@@ -1,9 +1,19 @@
-import React, { useState, useEffect, Suspense } from "react";
+import React, { useState, useEffect, useRef, useCallback, Suspense } from "react";
 import { Header } from "./components/Header";
-import { InventoryView } from "./components/InventoryView";
-import { PosView } from "./components/PosView";
-import { BodegaEditionView } from "./components/BodegaEditionView";
-import { SalesBookView } from "./components/SalesBookView";
+import { ModuleErrorBoundary } from "./components/ModuleErrorBoundary";
+
+const InventoryView = React.lazy(() =>
+  import("./components/InventoryView").then((m) => ({ default: m.InventoryView }))
+);
+const PosView = React.lazy(() =>
+  import("./components/PosView").then((m) => ({ default: m.PosView }))
+);
+const BodegaEditionView = React.lazy(() =>
+  import("./components/BodegaEditionView").then((m) => ({ default: m.BodegaEditionView }))
+);
+const SalesBookView = React.lazy(() =>
+  import("./components/SalesBookView").then((m) => ({ default: m.SalesBookView }))
+);
 
 const loadMovementsView = () =>
   import("./components/MovementsView").then((m) => ({ default: m.MovementsView }));
@@ -67,6 +77,10 @@ import {
   getStoredInitialSetupDone,
   saveStoredInitialSetupDone,
   parseFlexibleDate,
+  getStoredFiados,
+  saveFiados,
+  roundCurrency,
+  restoreFromDiskSnapshotIfNeeded,
 } from "./mockDb";
 import { testFirestoreConnection } from "./firebase";
 import {
@@ -75,14 +89,28 @@ import {
 } from "./services/licenseService";
 import { APP_VERSION } from "./version";
 import { saveInvoiceLocally } from "./services/invoiceStorageService";
-import { EditionSelectorModal } from "./components/EditionSelectorModal";
-import { InitialPosModeModal } from "./components/InitialPosModeModal";
-import { InitialSetupModal } from "./components/InitialSetupModal";
-import { LicenseLockScreen } from "./components/LicenseLockScreen";
 import { ExpirationWarningBanner } from "./components/ExpirationWarningBanner";
-import { UserProfileLoginModal } from "./components/UserProfileLoginModal";
-import { CommandPaletteModal, MainTabTarget, BodegaSubTabTarget } from "./components/CommandPaletteModal";
+import type { MainTabTarget, BodegaSubTabTarget } from "./components/CommandPaletteModal";
 import { isSoundEnabled, setSoundEnabled, playScanBeep } from "./utils/soundEffects";
+
+const EditionSelectorModal = React.lazy(() =>
+  import("./components/EditionSelectorModal").then((m) => ({ default: m.EditionSelectorModal }))
+);
+const InitialPosModeModal = React.lazy(() =>
+  import("./components/InitialPosModeModal").then((m) => ({ default: m.InitialPosModeModal }))
+);
+const InitialSetupModal = React.lazy(() =>
+  import("./components/InitialSetupModal").then((m) => ({ default: m.InitialSetupModal }))
+);
+const LicenseLockScreen = React.lazy(() =>
+  import("./components/LicenseLockScreen").then((m) => ({ default: m.LicenseLockScreen }))
+);
+const UserProfileLoginModal = React.lazy(() =>
+  import("./components/UserProfileLoginModal").then((m) => ({ default: m.UserProfileLoginModal }))
+);
+const CommandPaletteModal = React.lazy(() =>
+  import("./components/CommandPaletteModal").then((m) => ({ default: m.CommandPaletteModal }))
+);
 
 const UserManagementModal = React.lazy(() =>
   import("./components/UserManagementModal").then((m) => ({ default: m.UserManagementModal }))
@@ -253,18 +281,23 @@ export function App() {
 
   // Toast alert
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
       setToastMessage((prev) => (prev === msg ? null : prev));
     }, 3500);
-  };
+  }, []);
 
   const fetchLiveBcvRate = async (isManual = false) => {
     setIsLoadingBcv(true);
     try {
-      const data = await getBcvRates();
+      const data = await getBcvRates(isManual);
       if (data && data.usd) {
         const rate = typeof data.usd === "number" ? data.usd : parseFloat(data.usd);
         if (!isNaN(rate) && rate > 0) {
@@ -533,6 +566,8 @@ export function App() {
     setCurrentUser(user);
     saveStoredCurrentUser(user);
   };
+
+  const isProcessingFiscalSaleRef = useRef(false);
 
   const handleRestoreComplete = () => {
     setProducts(getStoredProducts());
@@ -811,12 +846,31 @@ export function App() {
     };
     silentSyncLicense();
 
+    // Auto-recuperación desde espejo en disco duro si la memoria del navegador fue limpiada accidentalmente
+    restoreFromDiskSnapshotIfNeeded().then((restored) => {
+      if (restored) {
+        handleRestoreComplete();
+        const { edition: restoredEdition } = getStoredAppEdition();
+        setAppEdition(restoredEdition);
+        setActiveCtkTab(restoredEdition === "bodega" ? "bodega" : "pos");
+        setShowInitialSetupModal(false);
+        showToast("🛡️ Datos restaurados automáticamente desde el respaldo espejo en disco duro.");
+      }
+    });
+
+    // Sincronización en vivo entre múltiples ventanas/pestañas abiertas en la misma PC
+    const handleExternalStorageSync = () => {
+      handleRestoreComplete();
+    };
+
     const handleOnlineReconnect = () => {
       silentSyncLicense();
     };
     window.addEventListener("online", handleOnlineReconnect);
+    window.addEventListener("faraday:storage-external-sync", handleExternalStorageSync);
     return () => {
       window.removeEventListener("online", handleOnlineReconnect);
+      window.removeEventListener("faraday:storage-external-sync", handleExternalStorageSync);
     };
   }, []);
 
@@ -1088,12 +1142,68 @@ export function App() {
     );
   };
 
-  const handleBodegaStockUpdate = (productId: number, newStock: number) => {
-    const updated = products.map((p) =>
-      p.id === productId ? { ...p, stock_actual: Math.max(0, newStock) } : p
-    );
-    updateProductsState(updated);
-  };
+  const handleBodegaStockUpdate = useCallback((productId: number, newStock: number) => {
+    setProducts((prev) => {
+      const updated = prev.map((p) =>
+        p.id === productId
+          ? { ...p, stock_actual: Math.max(0, Number(newStock.toFixed(3))) }
+          : p
+      );
+      saveProducts(updated);
+      return updated;
+    });
+  }, []);
+
+  const handleBatchBodegaStockDeduct = useCallback(
+    (deductions: Array<{ productId: number; quantity: number }>) => {
+      if (!deductions || deductions.length === 0) return;
+      const deductMap = new Map<number, number>();
+      for (const item of deductions) {
+        deductMap.set(item.productId, (deductMap.get(item.productId) || 0) + item.quantity);
+      }
+      setProducts((prev) => {
+        const updated = prev.map((p) => {
+          const qty = deductMap.get(p.id);
+          if (!qty) return p;
+          return {
+            ...p,
+            stock_actual: Math.max(0, Number((p.stock_actual - qty).toFixed(3))),
+          };
+        });
+        saveProducts(updated);
+        return updated;
+      });
+    },
+    []
+  );
+
+  const handleRecordBodegaSale = useCallback(
+    (sale: Venta) => {
+      setSales((prev) => {
+        const nextSales = [sale, ...prev];
+        saveSales(nextSales);
+        return nextSales;
+      });
+      if (posMode === "inventory_only") {
+        saveInvoiceLocally(sale, posMode).then((res) => {
+          if (res.success && res.folder) {
+            showToast(`📁 Factura guardada en carpeta: facturas_emitidas/${res.folder}`);
+          } else if (res.success && res.filename) {
+            showToast(`📁 Factura guardada en disco: ${res.filename}`);
+          }
+        });
+      }
+    },
+    [posMode, showToast]
+  );
+
+  const handleOpenCatalogTab = useCallback(() => setActiveCtkTab("inventory"), []);
+  const handleOpenInvoiceAiTab = useCallback(() => setActiveCtkTab("invoice_ai"), []);
+  const handleUserChange = useCallback((newUser: SystemUser) => setCurrentUser(newUser), []);
+  const handleClearSalesState = useCallback(() => {
+    setSales([]);
+    saveSales([]);
+  }, []);
 
   // POS Complete Sale with Venezuelan Fiscal Rules (Providencia SNAT/00071 & IGTF 3%)
   const handleCompleteSale = (
@@ -1122,170 +1232,184 @@ export function App() {
       imprenta_digital_fecha_asignacion?: string;
     }
   ): Venta => {
-    // 1. Verificación obligatoria contra saldos negativos (LISLR Art. 177)
-    for (const it of items) {
-      const p = products.find((prod) => prod.id === it.producto.id);
-      if (!p || it.cantidad > p.stock_actual) {
-        showToast(
-          `❌ ERROR FISCAL BLOQUEANTE (Art. 177): Stock insuficiente para '${it.producto.nombre}'.`
-        );
-        throw new Error(`Stock insuficiente para ${it.producto.nombre}`);
-      }
+    if (isProcessingFiscalSaleRef.current) {
+      throw new Error("Cobro en proceso, evitando duplicación por doble clic.");
     }
+    isProcessingFiscalSaleRef.current = true;
 
-    // 2. Desglose Tributario Dual USD y VES
-    let baseExentaUsd = 0;
-    let baseImponibleUsd = 0;
-
-    items.forEach((it) => {
-      if (it.alicuota_iva === 0) {
-        baseExentaUsd += it.subtotal;
-      } else {
-        baseImponibleUsd += it.subtotal;
+    try {
+      // 1. Verificación obligatoria contra saldos negativos (LISLR Art. 177)
+      for (const it of items) {
+        const p = products.find((prod) => prod.id === it.producto.id);
+        if (!p || it.cantidad > p.stock_actual) {
+          showToast(
+            `❌ ERROR FISCAL BLOQUEANTE (Art. 177): Stock insuficiente para '${it.producto.nombre}'.`
+          );
+          throw new Error(`Stock insuficiente para ${it.producto.nombre}`);
+        }
       }
-    });
 
-    const ivaUsd = Math.round(baseImponibleUsd * 0.16 * 100) / 100;
-    const subtotalConIvaUsd = baseExentaUsd + baseImponibleUsd + ivaUsd;
+      // 2. Desglose Tributario Dual USD y VES con precisión decimal estricta
+      let baseExentaUsd = 0;
+      let baseImponibleUsd = 0;
 
-    // IGTF 3% si el usuario seleccionó aplicarlo (o sobre la porción en divisas en caso de Pago Mixto)
-    const aplicaIgtf =
-      aplicaIgtfCustom !== undefined
-        ? aplicaIgtfCustom
-        : metodo === "Divisas en Efectivo" || metodo === "Criptoactivos";
+      items.forEach((it) => {
+        if (it.alicuota_iva === 0) {
+          baseExentaUsd = roundCurrency(baseExentaUsd + it.subtotal);
+        } else {
+          baseImponibleUsd = roundCurrency(baseImponibleUsd + it.subtotal);
+        }
+      });
 
-    const baseIgtfUsd =
-      posMetadata?.monto_base_igtf_usd !== undefined
-        ? Math.min(subtotalConIvaUsd, Math.max(0, posMetadata.monto_base_igtf_usd))
-        : subtotalConIvaUsd;
+      const ivaUsd = roundCurrency(baseImponibleUsd * 0.16);
+      const subtotalConIvaUsd = roundCurrency(baseExentaUsd + baseImponibleUsd + ivaUsd);
 
-    const igtfUsd =
-      aplicaIgtf && baseIgtfUsd > 0 ? Math.round(baseIgtfUsd * 0.03 * 100) / 100 : 0;
-    const totalUsd = Math.round((subtotalConIvaUsd + igtfUsd) * 100) / 100;
+      // IGTF 3% si el usuario seleccionó aplicarlo (o sobre la porción en divisas en caso de Pago Mixto)
+      const aplicaIgtf =
+        aplicaIgtfCustom !== undefined
+          ? aplicaIgtfCustom
+          : metodo === "Divisas en Efectivo" || metodo === "Criptoactivos";
 
-    // Conversión a Bolívares (VES) a Tasa Oficial BCV
-    const baseExentaVes = Math.round(baseExentaUsd * bcvRate * 100) / 100;
-    const baseImponibleVes = Math.round(baseImponibleUsd * bcvRate * 100) / 100;
-    const ivaVes = Math.round(ivaUsd * bcvRate * 100) / 100;
-    const igtfVes = Math.round(igtfUsd * bcvRate * 100) / 100;
-    const totalVes = Math.round(totalUsd * bcvRate * 100) / 100;
+      const baseIgtfUsd =
+        posMetadata?.monto_base_igtf_usd !== undefined
+          ? roundCurrency(Math.min(subtotalConIvaUsd, Math.max(0, posMetadata.monto_base_igtf_usd)))
+          : subtotalConIvaUsd;
 
-    const now = new Date();
-    const dateStr = now.toISOString().slice(0, 19).replace("T", " ");
+      const igtfUsd =
+        aplicaIgtf && baseIgtfUsd > 0 ? roundCurrency(baseIgtfUsd * 0.03) : 0;
+      const totalUsd = roundCurrency(subtotalConIvaUsd + igtfUsd);
 
-    const newSale: Venta = {
-      id: sales.length + 1,
-      numero_factura: numeroFactura,
-      numero_control: numeroControl,
-      folio_ticket: numeroFactura,
-      fecha_hora: dateStr,
-      fecha: dateStr,
-      cliente_rif: clienteRif,
-      cliente_nombre: clienteNombre,
-      cliente_direccion: clienteDireccion,
-      base_exenta_usd: baseExentaUsd,
-      base_imponible_usd: baseImponibleUsd,
-      iva_usd: ivaUsd,
-      monto_base_igtf_usd: aplicaIgtf ? baseIgtfUsd : 0,
-      igtf_usd: igtfUsd,
-      total_usd: totalUsd,
-      total: totalUsd,
-      tasa_bcv: bcvRate,
-      base_exenta_ves: baseExentaVes,
-      base_imponible_ves: baseImponibleVes,
-      iva_ves: ivaVes,
-      igtf_ves: igtfVes,
-      total_ves: totalVes,
-      aplica_igtf: aplicaIgtf,
-      metodo_pago: metodo,
-      moneda_pago: metodo === "Divisas en Efectivo" || metodo === "Criptoactivos" ? "USD" : "VES",
-      monto_pagado,
-      cambio,
-      usuario: currentUser ? `${currentUser.nombre_completo} (${currentUser.rol === "ADMIN" ? "Administrador" : "Cajero"})` : "Caja 1 Fiscal",
-      pos_referencia: posMetadata?.referencia,
-      pos_lote: posMetadata?.lote,
-      pos_aprobacion: posMetadata?.aprobacion,
-      pos_terminal: posMetadata?.terminal,
-      pagos_mixtos: posMetadata?.pagos_mixtos,
-      imprenta_digital_proveedor: posMetadata?.imprenta_digital_proveedor,
-      imprenta_digital_rif: posMetadata?.imprenta_digital_rif,
-      imprenta_digital_autorizacion: posMetadata?.imprenta_digital_autorizacion,
-      imprenta_digital_hash: posMetadata?.imprenta_digital_hash,
-      imprenta_digital_url: posMetadata?.imprenta_digital_url,
-      imprenta_digital_fecha_asignacion: posMetadata?.imprenta_digital_fecha_asignacion,
-      estado: "ACTIVA",
-      items: items.map((it) => ({
-        producto_id: it.producto.id,
-        nombre: it.producto.nombre,
-        cantidad: it.cantidad,
-        precio_unitario: it.precio_unitario,
-        subtotal: it.subtotal,
-        alicuota_iva: it.alicuota_iva,
-        es_exento: it.alicuota_iva === 0,
-        iva_monto_ves: Math.round(it.subtotal * (it.alicuota_iva / 100) * bcvRate * 100) / 100,
-      })),
-    };
+      // Conversión a Bolívares (VES) a Tasa Oficial BCV
+      const baseExentaVes = roundCurrency(baseExentaUsd * bcvRate);
+      const baseImponibleVes = roundCurrency(baseImponibleUsd * bcvRate);
+      const ivaVes = roundCurrency(ivaUsd * bcvRate);
+      const igtfVes = roundCurrency(igtfUsd * bcvRate);
+      const totalVes = roundCurrency(totalUsd * bcvRate);
 
-    // 3. Descontar inventario en tabla de productos y asentar en Kardex
-    const productSoldMap = new Map<number, number>();
-    items.forEach((it) => {
-      productSoldMap.set(it.producto.id, it.cantidad);
-    });
+      const now = new Date();
+      const dateStr = now.toISOString().slice(0, 19).replace("T", " ");
 
-    const updatedProducts = products.map((p) => {
-      const soldQty = productSoldMap.get(p.id);
-      if (soldQty) {
-        return { ...p, stock_actual: Math.max(0, p.stock_actual - soldQty) };
-      }
-      return p;
-    });
-
-    // 4. Registrar movimientos de SALIDA por venta en Kardex (LISLR Art. 177)
-    const newKardexItems: Movimiento[] = items.map((it, idx) => {
-      const p = products.find((prod) => prod.id === it.producto.id);
-      const currentPmp = p?.costo_promedio_ponderado || p?.precio_costo || 0;
-      const resultingStock = (p?.stock_actual || 0) - it.cantidad;
-
-      return {
-        id: movements.length + idx + 1,
-        producto_id: it.producto.id,
-        producto_nombre: it.producto.nombre,
-        tipo: "SALIDA",
-        cantidad: it.cantidad,
-        costo_unitario: currentPmp,
-        costo_promedio_ponderado: currentPmp,
-        stock_resultante: resultingStock,
-        motivo: `Factura Fiscal N° ${numeroFactura} (${clienteNombre})`,
+      const newSale: Venta = {
+        id: sales.length + 1,
+        numero_factura: numeroFactura,
+        numero_control: numeroControl,
+        folio_ticket: numeroFactura,
+        fecha_hora: dateStr,
         fecha: dateStr,
-        usuario: currentUser?.username || "Caja 1",
-        referencia_factura: numeroFactura,
+        cliente_rif: clienteRif,
+        cliente_nombre: clienteNombre,
+        cliente_direccion: clienteDireccion,
+        base_exenta_usd: baseExentaUsd,
+        base_imponible_usd: baseImponibleUsd,
+        iva_usd: ivaUsd,
+        monto_base_igtf_usd: aplicaIgtf ? baseIgtfUsd : 0,
+        igtf_usd: igtfUsd,
+        total_usd: totalUsd,
+        total: totalUsd,
+        tasa_bcv: bcvRate,
+        base_exenta_ves: baseExentaVes,
+        base_imponible_ves: baseImponibleVes,
+        iva_ves: ivaVes,
+        igtf_ves: igtfVes,
+        total_ves: totalVes,
+        aplica_igtf: aplicaIgtf,
+        metodo_pago: metodo,
+        moneda_pago: metodo === "Divisas en Efectivo" || metodo === "Criptoactivos" ? "USD" : "VES",
+        monto_pagado: roundCurrency(monto_pagado),
+        cambio: roundCurrency(cambio),
+        usuario: currentUser ? `${currentUser.nombre_completo} (${currentUser.rol === "ADMIN" ? "Administrador" : "Cajero"})` : "Caja 1 Fiscal",
+        pos_referencia: posMetadata?.referencia,
+        pos_lote: posMetadata?.lote,
+        pos_aprobacion: posMetadata?.aprobacion,
+        pos_terminal: posMetadata?.terminal,
+        pagos_mixtos: posMetadata?.pagos_mixtos,
+        imprenta_digital_proveedor: posMetadata?.imprenta_digital_proveedor,
+        imprenta_digital_rif: posMetadata?.imprenta_digital_rif,
+        imprenta_digital_autorizacion: posMetadata?.imprenta_digital_autorizacion,
+        imprenta_digital_hash: posMetadata?.imprenta_digital_hash,
+        imprenta_digital_url: posMetadata?.imprenta_digital_url,
+        imprenta_digital_fecha_asignacion: posMetadata?.imprenta_digital_fecha_asignacion,
+        estado: "ACTIVA",
+        items: items.map((it) => ({
+          producto_id: it.producto.id,
+          nombre: it.producto.nombre,
+          cantidad: it.cantidad,
+          precio_unitario: roundCurrency(it.precio_unitario),
+          subtotal: roundCurrency(it.subtotal),
+          alicuota_iva: it.alicuota_iva,
+          es_exento: it.alicuota_iva === 0,
+          iva_monto_ves: roundCurrency(it.subtotal * (it.alicuota_iva / 100) * bcvRate),
+        })),
       };
-    });
 
-    // Avanzar correlativo oficial
-    const nextCorr = advanceCorrelativosFiscales();
-    setCorrelativos(nextCorr);
+      // 3. Descontar inventario en tabla de productos y asentar en Kardex
+      const productSoldMap = new Map<number, number>();
+      items.forEach((it) => {
+        productSoldMap.set(it.producto.id, it.cantidad);
+      });
 
-    updateProductsState(updatedProducts);
-    updateMovementsState([...newKardexItems, ...movements]);
-    updateSalesState([newSale, ...sales]);
+      const updatedProducts = products.map((p) => {
+        const soldQty = productSoldMap.get(p.id);
+        if (soldQty) {
+          return {
+            ...p,
+            stock_actual: Math.max(0, Number((p.stock_actual - soldQty).toFixed(3))),
+          };
+        }
+        return p;
+      });
 
-    logger.info("Facturación Fiscal", `Factura N° ${numeroFactura} emitida a ${clienteNombre} (${metodo}) por $${totalUsd.toFixed(2)} USD (Bs. ${totalVes.toFixed(2)})`, {
-      factura: numeroFactura,
-      control: numeroControl,
-      cliente: clienteNombre,
-      rif: clienteRif,
-      metodo,
-      items: items.length,
-      totalUsd,
-      totalVes,
-      tasaBcv: bcvRate,
-    });
+      // 4. Registrar movimientos de SALIDA por venta en Kardex (LISLR Art. 177)
+      const newKardexItems: Movimiento[] = items.map((it, idx) => {
+        const p = products.find((prod) => prod.id === it.producto.id);
+        const currentPmp = p?.costo_promedio_ponderado || p?.precio_costo || 0;
+        const resultingStock = Number(((p?.stock_actual || 0) - it.cantidad).toFixed(3));
 
-    showToast(
-      `Factura Fiscal N° ${numeroFactura} procesada exitosamente (Total: Bs. ${totalVes.toFixed(2)} / $${totalUsd.toFixed(2)}).`
-    );
-    return newSale;
+        return {
+          id: movements.length + idx + 1,
+          producto_id: it.producto.id,
+          producto_nombre: it.producto.nombre,
+          tipo: "SALIDA",
+          cantidad: it.cantidad,
+          costo_unitario: currentPmp,
+          costo_promedio_ponderado: currentPmp,
+          stock_resultante: resultingStock,
+          motivo: `Factura Fiscal N° ${numeroFactura} (${clienteNombre})`,
+          fecha: dateStr,
+          usuario: currentUser?.username || "Caja 1",
+          referencia_factura: numeroFactura,
+        };
+      });
+
+      // Avanzar correlativo oficial
+      const nextCorr = advanceCorrelativosFiscales();
+      setCorrelativos(nextCorr);
+
+      updateProductsState(updatedProducts);
+      updateMovementsState([...newKardexItems, ...movements]);
+      updateSalesState([newSale, ...sales]);
+
+      logger.info("Facturación Fiscal", `Factura N° ${numeroFactura} emitida a ${clienteNombre} (${metodo}) por $${totalUsd.toFixed(2)} USD (Bs. ${totalVes.toFixed(2)})`, {
+        factura: numeroFactura,
+        control: numeroControl,
+        cliente: clienteNombre,
+        rif: clienteRif,
+        metodo,
+        items: items.length,
+        totalUsd,
+        totalVes,
+        tasaBcv: bcvRate,
+      });
+
+      showToast(
+        `Factura Fiscal N° ${numeroFactura} procesada exitosamente (Total: Bs. ${totalVes.toFixed(2)} / $${totalUsd.toFixed(2)}).`
+      );
+      return newSale;
+    } finally {
+      setTimeout(() => {
+        isProcessingFiscalSaleRef.current = false;
+      }, 350);
+    }
   };
 
   // Emitir Nota de Crédito / Anulación de Factura con reintegro de Stock y Kardex (Punto 4)
@@ -1358,6 +1482,44 @@ export function App() {
     setSales(updatedSales);
     saveSales(updatedSales);
 
+    // 4. Si la venta anulada fue un Fiado en la Libreta de Vecinos, descontar automáticamente esa deuda
+    const metodoLower = (targetSale.metodo_pago || "").toLowerCase();
+    if (metodoLower.includes("fiado")) {
+      const fiadoMatch = targetSale.metodo_pago.match(/Fiado\s*\((.+)\)/i);
+      const targetNeighborName = (fiadoMatch ? fiadoMatch[1] : targetSale.cliente_nombre || "").trim().toLowerCase();
+      if (targetNeighborName) {
+        const storedFiados = getStoredFiados();
+        let fiadoUpdated = false;
+        const nextFiados = storedFiados.map((f) => {
+          if (f.nombre.trim().toLowerCase() === targetNeighborName) {
+            fiadoUpdated = true;
+            const nuevoSaldoUsd = Math.max(0, Number((f.saldo_deuda_usd - (targetSale.total_usd || 0)).toFixed(2)));
+            const reversalMov = {
+              id: `rev-${Date.now()}`,
+              fecha: new Date().toLocaleString("es-VE"),
+              tipo: "ABONO_PAGO" as const,
+              concepto: `Anulación / Devolución Venta ${targetSale.numero_factura} (${ncNumber}): ${motivo}`,
+              monto_usd: targetSale.total_usd || 0,
+              monto_ves: targetSale.total_ves || (targetSale.total_usd || 0) * bcvRate,
+              tasa_bcv: targetSale.tasa_bcv || bcvRate,
+              metodo_abono: "Nota de Crédito / Devolución",
+            };
+            return {
+              ...f,
+              saldo_deuda_usd: nuevoSaldoUsd,
+              saldo_deuda_ves: Number((nuevoSaldoUsd * bcvRate).toFixed(2)),
+              ultimo_movimiento: new Date().toLocaleString("es-VE"),
+              historial: [reversalMov, ...(f.historial || [])],
+            };
+          }
+          return f;
+        });
+        if (fiadoUpdated) {
+          saveFiados(nextFiados);
+        }
+      }
+    }
+
     logger.warn(
       "Nota de Crédito / Anulación",
       `Emitida ${ncNumber} anulando Factura N° ${targetSale.numero_factura}. Stock reintegrado al almacén. Motivo: ${motivo}`,
@@ -1370,7 +1532,7 @@ export function App() {
     );
 
     showToast(
-      `✅ Nota de Crédito ${ncNumber} emitida. Factura ${targetSale.numero_factura} anulada y stock reintegrado al inventario.`
+      `✅ Nota de Crédito ${ncNumber} emitida. Venta ${targetSale.numero_factura} anulada y stock reintegrado.`
     );
   };
 
@@ -1562,29 +1724,25 @@ export function App() {
   };
 
   // Handle selecting POS Operational Mode (SmartPOS vs Solo Inventario & Total)
-  const handleSelectPosMode = (mode: PosOperationalMode) => {
-    setPosMode(mode);
-    savePosOperationalMode(mode);
-    setShowPosModeModal(false);
-    setIsFirstRunPosMode(false);
-    showToast(
-      mode === "inventory_only"
-        ? "🛒 Modo 'Solo Inventario & Total' activo. ¡Listo para totalizar y descontar existencias!"
-        : "📲 Modo 'SmartPOS Integrado' activo. ¡Listo para transacciones con terminal bancario!"
-    );
-  };
+  const handleSelectPosMode = useCallback(
+    (mode: PosOperationalMode) => {
+      setPosMode(mode);
+      savePosOperationalMode(mode);
+      setShowPosModeModal(false);
+      setIsFirstRunPosMode(false);
+      showToast(
+        mode === "inventory_only"
+          ? "🛒 Modo 'Solo Inventario & Total' activo. ¡Listo para totalizar y descontar existencias!"
+          : "📲 Modo 'SmartPOS Integrado' activo. ¡Listo para transacciones con terminal bancario!"
+      );
+    },
+    [showToast]
+  );
 
   return (
     <div className="faraday-theme-root min-h-screen bg-[#EEE8DB] text-[#222629] flex flex-col font-sans selection:bg-[#7B61C9] selection:text-white relative overflow-x-hidden">
-      {/* Orbes Difuminados de Armonía Triádica (Verde Agua #68B8A6 izq/centro, Violeta #7B61C9 y Lavanda #A592DC der) */}
-      <div className="fixed inset-0 pointer-events-none z-0 overflow-hidden" aria-hidden="true">
-        <div className="absolute -top-20 left-[6%] w-[440px] h-[440px] rounded-full bg-[#68B8A6]/45 blur-[110px]" />
-        <div className="absolute top-[38%] left-[20%] w-[460px] h-[360px] rounded-full bg-[#68B8A6]/35 blur-[125px]" />
-        <div className="absolute top-[10%] left-[44%] w-[360px] h-[300px] rounded-full bg-white/70 blur-[100px]" />
-        <div className="absolute top-[14%] right-[8%] w-[420px] h-[380px] rounded-full bg-[#7B61C9]/30 blur-[120px]" />
-        <div className="absolute bottom-[6%] right-[10%] w-[480px] h-[400px] rounded-full bg-[#A592DC]/45 blur-[125px]" />
-        <div className="absolute bottom-[8%] left-[12%] w-[360px] h-[260px] rounded-full bg-[#E09F3E]/20 blur-[115px]" />
-      </div>
+      {/* Fondo ambiental ligero con gradientes radiales (sin blur() en GPU para máxima fluidez) */}
+      <div className="fixed inset-0 pointer-events-none z-0 faraday-ambient-bg" aria-hidden="true" />
 
       {/* Animación de Inicio de 3 Segundos (FaradayPOS) */}
       {showStartupSplash && (
@@ -1600,10 +1758,9 @@ export function App() {
           <div className="relative flex flex-col items-center gap-3 animate-faraday-icon-2s">
             <div className="w-32 h-32 sm:w-36 sm:h-36 rounded-3xl overflow-hidden border border-white/70 shadow-xl">
               <img
-                src="/src/assets/images/faraday_pos_dark_icon_1794172646016.jpg"
+                src="/app_icon.jpg"
                 alt="FaradayPOS"
                 className="w-full h-full object-cover"
-                referrerPolicy="no-referrer"
               />
             </div>
             <span className="text-xl sm:text-2xl font-extrabold tracking-tight text-[#222629]">
@@ -1652,6 +1809,7 @@ export function App() {
         soundEnabled={soundEnabledState}
         onToggleSound={handleToggleSound}
         onOpenCommandPalette={() => setShowCommandPalette(true)}
+        licenseDaysRemaining={licenseCheck.diasRestantes}
       />
 
       {/* Main Content Area */}
@@ -1661,6 +1819,7 @@ export function App() {
           license={clientLicense}
           checkResult={licenseCheck}
           bcvRate={bcvRate}
+          onOpenSubscriptionModal={() => setShowSubscriptionModal(true)}
         />
 
         {/* Toast Alert */}
@@ -1674,8 +1833,8 @@ export function App() {
         {/* Punto de Venta & Sistema de Inventario para Clientes */}
         <div className="rounded-2xl faraday-glass-shell">
           {/* Main Application Tab Bar (Unified Single Bar) */}
-          <div className="relative faraday-glass-bar rounded-t-2xl px-3 py-2 border-b border-white/60 flex items-center justify-between gap-2 overflow-x-auto scrollbar-none">
-            <div className="flex items-center gap-1.5 shrink-0">
+          <div className="relative faraday-glass-bar rounded-t-2xl px-2.5 sm:px-3 py-2 border-b border-white/60 flex flex-wrap items-center justify-between gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               {/* Pestañas Integradas de Edición Bodega */}
               {appEdition === "bodega" && (
                 <>
@@ -1846,6 +2005,12 @@ export function App() {
 
           {/* Inner Body */}
           <div className="relative p-3 lg:p-4 bg-transparent">
+            <ModuleErrorBoundary
+              moduleName={activeCtkTab}
+              onResetToMostrador={() =>
+                setActiveCtkTab(appEdition === "bodega" ? "bodega" : "pos")
+              }
+            >
                 <Suspense
                   fallback={
                     <div className="py-16 flex flex-col items-center justify-center gap-2 text-slate-400 text-xs font-mono">
@@ -1869,14 +2034,16 @@ export function App() {
                       sales={sales}
                       bcvRate={bcvRate}
                       onUpdateProductStock={handleBodegaStockUpdate}
-                      onRecordSale={(sale) => updateSalesState([sale, ...sales])}
+                      onBatchDeductStock={handleBatchBodegaStockDeduct}
+                      onRecordSale={handleRecordBodegaSale}
+                      onVoidSale={handleVoidSale}
                       showToast={showToast}
                       posMode={posMode}
                       onTogglePosMode={handleSelectPosMode}
                       currentUser={currentUser}
-                      onUserChange={(newUser) => setCurrentUser(newUser)}
-                      onOpenCatalog={() => setActiveCtkTab("inventory")}
-                      onOpenInvoiceAi={() => setActiveCtkTab("invoice_ai")}
+                      onUserChange={handleUserChange}
+                      onOpenCatalog={handleOpenCatalogTab}
+                      onOpenInvoiceAi={handleOpenInvoiceAiTab}
                       activeTab={activeBodegaTab}
                       onTabChange={setActiveBodegaTab}
                       externalCommandTrigger={bodegaCommandTrigger}
@@ -1906,7 +2073,7 @@ export function App() {
                       onCompleteSale={handleCompleteSale}
                       posMode={posMode}
                       onTogglePosMode={handleSelectPosMode}
-                      onOpenCatalog={() => setActiveCtkTab("inventory")}
+                      onOpenCatalog={handleOpenCatalogTab}
                     />
                   )}
 
@@ -1914,7 +2081,7 @@ export function App() {
                     <SalesBookView
                       sales={sales}
                       bcvRate={bcvRate}
-                      onClearSales={() => updateSalesState([])}
+                      onClearSales={handleClearSalesState}
                       onVoidSale={handleVoidSale}
                       showToast={showToast}
                       currentUser={currentUser}
@@ -1938,7 +2105,8 @@ export function App() {
                     />
                   )}
                 </Suspense>
-              </div>
+            </ModuleErrorBoundary>
+          </div>
             </div>
         </main>
 
@@ -1985,39 +2153,42 @@ export function App() {
         </div>
       </footer>
 
-      {/* Paleta de Comandos Rápidos (Ctrl + K o F2) */}
-      <CommandPaletteModal
-        isOpen={showCommandPalette}
-        onClose={() => setShowCommandPalette(false)}
-        products={products}
-        bcvRate={bcvRate}
-        soundEnabled={soundEnabledState}
-        onToggleSound={handleToggleSound}
-        onNavigateCommand={handleNavigateFromCommandPalette}
-      />
-
-      {/* Selector de Edición / Asistente Inicial */}
-      <EditionSelectorModal
-        isOpen={showEditionModal}
-        onClose={() => setShowEditionModal(false)}
-        currentEdition={appEdition}
-        onSelectEdition={handleSelectEdition}
-        isFirstRun={isFirstRunModal}
-        clientLicense={clientLicense}
-        onUpdateLicense={handleUpdateLicenseState}
-      />
-
-      {/* Asistente de Selección de Modo Operativo (SmartPOS vs Solo Inventario & Total) */}
-      <InitialPosModeModal
-        isOpen={showPosModeModal}
-        onClose={() => setShowPosModeModal(false)}
-        currentMode={posMode}
-        onSelectMode={handleSelectPosMode}
-        isFirstRun={isFirstRunPosMode}
-      />
-
       {/* Modales diferidos (Code Splitting bajo demanda) */}
       <Suspense fallback={null}>
+        {showCommandPalette && (
+          <CommandPaletteModal
+            isOpen={showCommandPalette}
+            onClose={() => setShowCommandPalette(false)}
+            products={products}
+            bcvRate={bcvRate}
+            soundEnabled={soundEnabledState}
+            onToggleSound={handleToggleSound}
+            onNavigateCommand={handleNavigateFromCommandPalette}
+          />
+        )}
+
+        {showEditionModal && (
+          <EditionSelectorModal
+            isOpen={showEditionModal}
+            onClose={() => setShowEditionModal(false)}
+            currentEdition={appEdition}
+            onSelectEdition={handleSelectEdition}
+            isFirstRun={isFirstRunModal}
+            clientLicense={clientLicense}
+            onUpdateLicense={handleUpdateLicenseState}
+          />
+        )}
+
+        {showPosModeModal && (
+          <InitialPosModeModal
+            isOpen={showPosModeModal}
+            onClose={() => setShowPosModeModal(false)}
+            currentMode={posMode}
+            onSelectMode={handleSelectPosMode}
+            isFirstRun={isFirstRunPosMode}
+          />
+        )}
+
         {showNodeJsModal && (
           <NodeJsSetupModal
             isOpen={showNodeJsModal}
@@ -2120,41 +2291,42 @@ export function App() {
             showToast={showToast}
           />
         )}
+
+        {showInitialSetupModal && (
+          <InitialSetupModal
+            isOpen={showInitialSetupModal}
+            onClose={() => setShowInitialSetupModal(false)}
+            initialConfig={negocioConfig}
+            initialEdition={appEdition}
+            initialPosMode={posMode}
+            bcvRate={bcvRate}
+            onComplete={handleInitialSetupComplete}
+            showToast={showToast}
+          />
+        )}
+
+        {!isLoggedIn && !showInitialSetupModal && (
+          <UserProfileLoginModal
+            isOpen={!isLoggedIn && !showInitialSetupModal}
+            onLoginSuccess={(user) => {
+              setCurrentUser(user);
+              setIsLoggedIn(true);
+              showToast(`¡Bienvenido/a al sistema, ${user.nombre_completo}!`);
+            }}
+            bcvRate={bcvRate}
+          />
+        )}
+
+        {licenseCheck.bloqueante && (
+          <LicenseLockScreen
+            license={clientLicense}
+            checkResult={licenseCheck}
+            bcvRate={bcvRate}
+            onSimulatePayment={handleSimulatePaymentRenewal}
+            onRetryVerification={handleRetryVerification}
+          />
+        )}
       </Suspense>
-
-      {/* Modal de Configuración Inicial (Datos del Negocio + Selección de Versión en Primer Inicio) */}
-      <InitialSetupModal
-        isOpen={showInitialSetupModal}
-        onClose={() => setShowInitialSetupModal(false)}
-        initialConfig={negocioConfig}
-        initialEdition={appEdition}
-        initialPosMode={posMode}
-        bcvRate={bcvRate}
-        onComplete={handleInitialSetupComplete}
-        showToast={showToast}
-      />
-
-      {/* Pantalla de Inicio de Sesión y Selección de Perfil con PIN */}
-      <UserProfileLoginModal
-        isOpen={!isLoggedIn && !showInitialSetupModal}
-        onLoginSuccess={(user) => {
-          setCurrentUser(user);
-          setIsLoggedIn(true);
-          showToast(`¡Bienvenido/a al sistema, ${user.nombre_completo}!`);
-        }}
-        bcvRate={bcvRate}
-      />
-
-      {/* Pantalla de Bloqueo por Licencia Vencida o Suspendida */}
-      {licenseCheck.bloqueante && (
-        <LicenseLockScreen
-          license={clientLicense}
-          checkResult={licenseCheck}
-          bcvRate={bcvRate}
-          onSimulatePayment={handleSimulatePaymentRenewal}
-          onRetryVerification={handleRetryVerification}
-        />
-      )}
     </div>
   );
 }

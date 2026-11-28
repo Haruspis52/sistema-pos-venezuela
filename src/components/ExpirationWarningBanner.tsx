@@ -20,12 +20,14 @@ interface ExpirationWarningBannerProps {
   license: RemoteClientLicense;
   checkResult: LicenseCheckResult;
   bcvRate: number;
+  onOpenSubscriptionModal?: () => void;
 }
 
 export const ExpirationWarningBanner: React.FC<ExpirationWarningBannerProps> = ({
   license,
   checkResult,
   bcvRate,
+  onOpenSubscriptionModal,
 }) => {
   const [isDismissed, setIsDismissed] = useState(false);
   const [showDetails, setShowDetails] = useState(true);
@@ -76,9 +78,20 @@ export const ExpirationWarningBanner: React.FC<ExpirationWarningBannerProps> = (
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {onOpenSubscriptionModal && (
+            <button
+              onClick={onOpenSubscriptionModal}
+              className="px-2.5 py-1.5 rounded-lg bg-[#248F78] hover:bg-[#1D7A66] text-white faraday-keep-white text-xs font-bold transition-all flex items-center gap-1 cursor-pointer shadow-sm"
+              title="Abrir panel de Soporte Técnico y Renovación de Licencia"
+            >
+              <CreditCard className="w-3.5 h-3.5" />
+              <span>Soporte / Renovar</span>
+            </button>
+          )}
+
           <button
             onClick={() => setShowDetails(!showDetails)}
-            className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-300 text-xs font-bold transition-all flex items-center gap-1"
+            className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-[#9A6310] text-xs font-bold transition-all flex items-center gap-1 cursor-pointer"
             title="Ver/Ocultar datos de pago"
           >
             <Smartphone className="w-3.5 h-3.5" />
@@ -88,7 +101,7 @@ export const ExpirationWarningBanner: React.FC<ExpirationWarningBannerProps> = (
 
           <button
             onClick={() => setIsDismissed(true)}
-            className="p-1.5 rounded-lg text-amber-400/70 hover:text-white hover:bg-amber-900/40 transition-colors"
+            className="p-1.5 rounded-lg text-[#9A6310]/70 hover:text-[#222629] hover:bg-amber-900/20 transition-colors cursor-pointer"
             title="Cerrar aviso temporalmente"
           >
             <X className="w-4 h-4" />

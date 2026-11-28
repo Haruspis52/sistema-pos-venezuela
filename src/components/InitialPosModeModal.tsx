@@ -85,8 +85,8 @@ export const InitialPosModeModal: React.FC<InitialPosModeModalProps> = ({
           )}
 
           <div className="flex items-center gap-3.5">
-            <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-amber-500 via-blue-600 to-indigo-600 flex items-center justify-center text-white shadow-lg shadow-blue-900/30 shrink-0">
-              <Layers className="w-6 h-6 text-white" />
+            <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-[#248F78] to-[#7B61C9] border border-white/70 ring-1 ring-[#7B61C9]/20 flex items-center justify-center text-white faraday-keep-white shadow-lg shadow-[#7B61C9]/20 shrink-0">
+              <Layers className="w-6 h-6 text-white faraday-keep-white drop-shadow-sm" />
             </div>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
@@ -169,10 +169,10 @@ export const InitialPosModeModal: React.FC<InitialPosModeModalProps> = ({
                   e.stopPropagation();
                   handleChoose("inventory_only");
                 }}
-                className={`mt-5 w-full py-2.5 px-4 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                className={`mt-5 w-full py-2.5 px-4 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer border ${
                   selectedMode === "inventory_only"
-                    ? "bg-amber-500 text-slate-950 hover:bg-amber-400 shadow-md font-extrabold"
-                    : "bg-slate-800 text-slate-200 hover:bg-amber-500 hover:text-slate-950"
+                    ? "bg-amber-500 border-amber-500 text-slate-950 hover:bg-amber-400 shadow-md font-extrabold"
+                    : "bg-white/85 border-[#E09F3E]/45 text-[#222629] hover:bg-amber-500 hover:border-amber-500 hover:text-slate-950 shadow-sm"
                 }`}
               >
                 <span>
@@ -244,10 +244,10 @@ export const InitialPosModeModal: React.FC<InitialPosModeModalProps> = ({
                   e.stopPropagation();
                   handleChoose("smartpos");
                 }}
-                className={`mt-5 w-full py-2.5 px-4 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                className={`mt-5 w-full py-2.5 px-4 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer border ${
                   selectedMode === "smartpos"
-                    ? "bg-blue-600 text-white hover:bg-blue-500 shadow-md shadow-blue-900/40 font-extrabold"
-                    : "bg-slate-800 text-slate-200 hover:bg-blue-600 hover:text-white"
+                    ? "bg-[#7B61C9] border-[#7B61C9] text-white faraday-keep-white hover:bg-[#6A50B8] shadow-md shadow-[#7B61C9]/30 font-extrabold"
+                    : "bg-white/85 border-[#7B61C9]/40 text-[#222629] hover:bg-[#7B61C9] hover:border-[#7B61C9] hover:text-white shadow-sm"
                 }`}
               >
                 <span>
@@ -284,7 +284,7 @@ export const InitialPosModeModal: React.FC<InitialPosModeModalProps> = ({
             className={`px-5 py-2 font-bold text-xs rounded-xl shadow-lg transition-all flex items-center gap-2 cursor-pointer ${
               selectedMode === "inventory_only"
                 ? "bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 shadow-amber-950/40"
-                : "bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white shadow-blue-900/30"
+                : "bg-gradient-to-r from-[#7B61C9] to-[#5B43AB] hover:from-[#6A50B8] hover:to-[#4C3696] text-white faraday-keep-white shadow-[#7B61C9]/30"
             }`}
           >
             <span>Confirmar y Entrar al Sistema</span>

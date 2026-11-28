@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useDeferredValue } from "react";
+import React, { useState, useMemo, useDeferredValue, Suspense } from "react";
 import {
   Producto,
   CartItem,
@@ -10,13 +10,29 @@ import {
   DigitalPrinterConfig,
 } from "../types";
 import { EMISOR_FISCAL_DEFAULT, getStoredEmisorFiscal, getStoredNegocioConfig } from "../mockDb";
-import { WizarPosModal } from "./WizarPosModal";
-import { WizarPosConfigModal } from "./WizarPosConfigModal";
-import { DigitalPrinterConfigModal } from "./DigitalPrinterConfigModal";
 import {
   getDigitalPrinterConfig,
   requestDigitalPrinterControlNumber,
 } from "../services/digitalPrinterService";
+
+const WizarPosModal = React.lazy(() =>
+  import("./WizarPosModal").then((m) => ({ default: m.WizarPosModal }))
+);
+const WizarPosConfigModal = React.lazy(() =>
+  import("./WizarPosConfigModal").then((m) => ({ default: m.WizarPosConfigModal }))
+);
+const DigitalPrinterConfigModal = React.lazy(() =>
+  import("./DigitalPrinterConfigModal").then((m) => ({
+    default: m.DigitalPrinterConfigModal,
+  }))
+);
+import {
+  printThermalTicket,
+  ventaToThermalTicketData,
+  getStoredThermalPaperWidth,
+  saveThermalPaperWidth,
+  ThermalPaperWidth,
+} from "../utils/thermalPrinter";
 import {
   useResizableColumns,
   ColumnResizeHandle,
@@ -84,7 +100,7 @@ interface PosViewProps {
   onOpenCatalog?: () => void;
 }
 
-export const PosView: React.FC<PosViewProps> = ({
+export const PosView: React.FC<PosViewProps> = React.memo(({
   products,
   bcvRate,
   correlativos,
@@ -110,6 +126,14 @@ export const PosView: React.FC<PosViewProps> = ({
     getDigitalPrinterConfig()
   );
   const [isAssigningDigitalControl, setIsAssigningDigitalControl] = useState(false);
+  const [thermalPaperWidth, setThermalPaperWidth] = useState<ThermalPaperWidth>(() =>
+    getStoredThermalPaperWidth()
+  );
+
+  const handleSelectThermalWidth = (w: ThermalPaperWidth) => {
+    setThermalPaperWidth(w);
+    saveThermalPaperWidth(w);
+  };
 
   const posCartColumns = useMemo<ColumnDef[]>(
     () => [
@@ -1797,66 +1821,108 @@ export const PosView: React.FC<PosViewProps> = ({
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-2">
-              <button
-                onClick={() => window.print()}
-                className="bg-slate-700 hover:bg-slate-600 text-white text-xs font-semibold px-4 py-2 rounded-lg transition-colors flex items-center gap-1.5"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Imprimir Comprobante</span>
-              </button>
-              <button
-                onClick={() => setShowTicketModal(false)}
-                className="bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold px-4 py-2 rounded-lg transition-colors"
-              >
-                Cerrar
-              </button>
+            <div className="flex items-center justify-between gap-2 pt-2">
+              <div className="flex items-center bg-slate-900 border border-slate-700 rounded-lg p-0.5 text-[10px] font-mono">
+                <button
+                  type="button"
+                  onClick={() => handleSelectThermalWidth("58mm")}
+                  className={`px-2 py-1 rounded transition-colors cursor-pointer ${
+                    thermalPaperWidth === "58mm"
+                      ? "bg-amber-500 text-slate-950 font-extrabold"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                  title="Rollo Térmico 58mm"
+                >
+                  58mm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleSelectThermalWidth("80mm")}
+                  className={`px-2 py-1 rounded transition-colors cursor-pointer ${
+                    thermalPaperWidth === "80mm"
+                      ? "bg-amber-500 text-slate-950 font-extrabold"
+                      : "text-slate-400 hover:text-white"
+                  }`}
+                  title="Rollo Térmico 80mm"
+                >
+                  80mm
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!completedSale) return;
+                    const ticketData = ventaToThermalTicketData(completedSale, bcvRate);
+                    printThermalTicket(ticketData, thermalPaperWidth);
+                  }}
+                  className="bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-extrabold px-4 py-2 rounded-lg transition-colors flex items-center gap-1.5 cursor-pointer shadow"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Imprimir Ticket ({thermalPaperWidth})</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowTicketModal(false)}
+                  className="bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold px-4 py-2 rounded-lg transition-colors cursor-pointer"
+                >
+                  Cerrar
+                </button>
+              </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* WizarPOS Q2 Integration Modal */}
-      <WizarPosModal
-        isOpen={showWizarPosModal}
-        totalVes={
-          paymentMethod === "Pago Mixto ($ + Bs)" && fiscalTotals.mixtoRemainingVes > 0
-            ? fiscalTotals.mixtoRemainingVes
-            : fiscalTotals.totalVes
-        }
-        totalUsd={
-          paymentMethod === "Pago Mixto ($ + Bs)" && fiscalTotals.mixtoRemainingUsd > 0
-            ? fiscalTotals.mixtoRemainingUsd
-            : fiscalTotals.totalUsd
-        }
-        facturaNumero={customFactura || `FAC-${new Date().getFullYear()}-0001`}
-        clienteNombre={clienteNombre || "CONSUMIDOR FINAL"}
-        clienteRif={fullRif}
-        onSuccess={handleWizarPosSuccess}
-        onCancel={() => setShowWizarPosModal(false)}
-      />
+      <Suspense fallback={null}>
+        {/* WizarPOS Q2 Integration Modal */}
+        {showWizarPosModal && (
+          <WizarPosModal
+            isOpen={showWizarPosModal}
+            totalVes={
+              paymentMethod === "Pago Mixto ($ + Bs)" && fiscalTotals.mixtoRemainingVes > 0
+                ? fiscalTotals.mixtoRemainingVes
+                : fiscalTotals.totalVes
+            }
+            totalUsd={
+              paymentMethod === "Pago Mixto ($ + Bs)" && fiscalTotals.mixtoRemainingUsd > 0
+                ? fiscalTotals.mixtoRemainingUsd
+                : fiscalTotals.totalUsd
+            }
+            facturaNumero={customFactura || `FAC-${new Date().getFullYear()}-0001`}
+            clienteNombre={clienteNombre || "CONSUMIDOR FINAL"}
+            clienteRif={fullRif}
+            onSuccess={handleWizarPosSuccess}
+            onCancel={() => setShowWizarPosModal(false)}
+          />
+        )}
 
-      {/* WizarPOS Q2 Dedicated Configuration Modal */}
-      <WizarPosConfigModal
-        isOpen={showWizarPosConfigModal}
-        onClose={() => setShowWizarPosConfigModal(false)}
-        onSaved={(cfg) => setWizarPosIp(cfg.ip)}
-      />
+        {/* WizarPOS Q2 Dedicated Configuration Modal */}
+        {showWizarPosConfigModal && (
+          <WizarPosConfigModal
+            isOpen={showWizarPosConfigModal}
+            onClose={() => setShowWizarPosConfigModal(false)}
+            onSaved={(cfg) => setWizarPosIp(cfg.ip)}
+          />
+        )}
 
-      {/* Conector de Imprenta Digital Autorizada SENIAT (Providencia SNAT/2024/000102) */}
-      <DigitalPrinterConfigModal
-        isOpen={showDigitalPrinterModal}
-        onClose={() => setShowDigitalPrinterModal(false)}
-        onSaved={(cfg) => {
-          setDigitalPrinterConfig(cfg);
-          if (cfg.serieControlPrefix) {
-            setCustomControl(
-              `${cfg.serieControlPrefix}-${correlativos.controlNum.toString().padStart(6, "0")}`
-            );
-          }
-        }}
-      />
+        {/* Conector de Imprenta Digital Autorizada SENIAT (Providencia SNAT/2024/000102) */}
+        {showDigitalPrinterModal && (
+          <DigitalPrinterConfigModal
+            isOpen={showDigitalPrinterModal}
+            onClose={() => setShowDigitalPrinterModal(false)}
+            onSaved={(cfg) => {
+              setDigitalPrinterConfig(cfg);
+              if (cfg.serieControlPrefix) {
+                setCustomControl(
+                  `${cfg.serieControlPrefix}-${correlativos.controlNum.toString().padStart(6, "0")}`
+                );
+              }
+            }}
+          />
+        )}
+      </Suspense>
     </div>
     </div>
   );
-};
+});

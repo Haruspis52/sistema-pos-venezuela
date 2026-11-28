@@ -27,11 +27,11 @@ export const AppIconModal: React.FC<AppIconModalProps> = ({
 
   if (!isOpen) return null;
 
-  const iconUrl = "/src/assets/images/faraday_pos_dark_icon_1794172646016.jpg";
+  const iconUrl = "/app_icon.jpg";
 
   const handleDownload = (filename: string) => {
     const link = document.createElement("a");
-    link.href = iconUrl;
+    link.href = filename.endsWith(".ico") ? "/favicon.ico" : iconUrl;
     link.download = filename;
     document.body.appendChild(link);
     link.click();

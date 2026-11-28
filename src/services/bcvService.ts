@@ -8,73 +8,105 @@ export interface BcvRateResult {
 }
 
 /**
+ * Ejecuta un fetch con AbortController y tiempo límite estricto (por defecto 4.5s)
+ * para evitar que conexiones lentas o colgadas bloqueen la interfaz del POS.
+ */
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs = 4500
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Consulta la cotización oficial del Banco Central de Venezuela (BCV).
  * 1. Prioridad 1: Consulta directa a la web oficial del BCV (bcv.org.ve) a través del backend,
  *    obteniendo de forma inmediata la tasa publicada para el fin de semana o siguiente día hábil (Fecha Valor).
  * 2. Prioridad 2: Respaldo con DolarApi (Oficial BCV para USD y EUR).
  * 3. Prioridad 3: Fallback a Open Exchange Rates (open.er-api.com).
  */
-export async function getBcvRates(): Promise<BcvRateResult> {
+export async function getBcvRates(forceRefresh = false): Promise<BcvRateResult> {
   const timestamp = Date.now();
+  const forceParam = forceRefresh ? "&force=true" : "";
 
-  // 1. Intentar primero con el endpoint oficial directo del backend (bcv.org.ve en tiempo real)
+  // 1. Intentar primero con el endpoint oficial directo del backend (bcv.org.ve en tiempo real con caché inteligente)
   try {
-    const res = await fetch(`/api/bcv?_t=${timestamp}`, { cache: "no-store" });
+    const res = await fetchWithTimeout(`/api/bcv?_t=${timestamp}${forceParam}`, { cache: "no-store" }, 5000);
     if (res.ok) {
       const data = await res.json();
-      if (data && data.usd && data.usd > 0) {
+      const usdVal = Number(data?.usd);
+      if (data && !isNaN(usdVal) && usdVal > 0) {
         return {
           success: true,
           source: data.source || "BCV Oficial Directo (bcv.org.ve)",
-          usd: Number(data.usd),
-          eur: data.eur ? Number(data.eur) : null,
+          usd: usdVal,
+          eur: data.eur && !isNaN(Number(data.eur)) ? Number(data.eur) : null,
           fechaValor: data.fechaValor || undefined,
           updatedAt: data.updatedAt || new Date().toISOString(),
         };
       }
     }
   } catch (backendError) {
-    console.warn("Fallo endpoint directo /api/bcv, intentando DolarApi...", backendError);
+    console.warn("Fallo o timeout en endpoint directo /api/bcv, intentando DolarApi...", backendError);
   }
 
-  // 2. Intentar con DolarApi (Oficial BCV)
+  // 2. Intentar con DolarApi (Oficial BCV) con timeout de 4.5 segundos
   try {
     const [usdRes, eurRes] = await Promise.all([
-      fetch(`https://ve.dolarapi.com/v1/dolares/oficial?_t=${timestamp}`, { cache: "no-store" }),
-      fetch(`https://ve.dolarapi.com/v1/euros/oficial?_t=${timestamp}`, { cache: "no-store" }),
+      fetchWithTimeout(`https://ve.dolarapi.com/v1/dolares/oficial?_t=${timestamp}`, { cache: "no-store" }, 4500),
+      fetchWithTimeout(`https://ve.dolarapi.com/v1/euros/oficial?_t=${timestamp}`, { cache: "no-store" }, 4500).catch(() => null),
     ]);
 
-    if (usdRes.ok) {
+    if (usdRes && usdRes.ok) {
       const usdData = await usdRes.json();
-      const eurData = eurRes.ok ? await eurRes.json() : null;
+      const eurData = eurRes && eurRes.ok ? await eurRes.json().catch(() => null) : null;
+      const promedioUsd = Number(usdData?.promedio);
 
-      return {
-        success: true,
-        source: "BCV Oficial (ve.dolarapi.com)",
-        usd: usdData.promedio,
-        eur: eurData?.promedio || null,
-        fechaValor: usdData.fechaActualizacion || undefined,
-        updatedAt: usdData.fechaActualizacion,
-      };
+      if (!isNaN(promedioUsd) && promedioUsd > 0) {
+        return {
+          success: true,
+          source: "BCV Oficial (ve.dolarapi.com)",
+          usd: promedioUsd,
+          eur: eurData?.promedio && !isNaN(Number(eurData.promedio)) ? Number(eurData.promedio) : null,
+          fechaValor: usdData.fechaActualizacion || undefined,
+          updatedAt: usdData.fechaActualizacion || new Date().toISOString(),
+        };
+      }
     }
   } catch (error) {
-    console.warn("Fallo fuente secundaria DolarApi, intentando Open Exchange...", error);
+    console.warn("Fallo o timeout en fuente secundaria DolarApi, intentando Open Exchange...", error);
   }
 
-  // 3. Fallback de respaldo (open.er-api.com)
+  // 3. Fallback de respaldo (open.er-api.com) con timeout de 4.5 segundos
   try {
-    const res = await fetch(`https://open.er-api.com/v6/latest/USD?_t=${timestamp}`);
-    const data = await res.json();
-    return {
-      success: true,
-      source: "Open Exchange Rates (BCV)",
-      usd: data.rates.VES,
-      eur: null,
-      fechaValor: undefined,
-      updatedAt: data.time_last_update_utc,
-    };
+    const res = await fetchWithTimeout(`https://open.er-api.com/v6/latest/USD?_t=${timestamp}`, {}, 4500);
+    if (res.ok) {
+      const data = await res.json();
+      const vesRate = Number(data?.rates?.VES);
+      if (!isNaN(vesRate) && vesRate > 0) {
+        return {
+          success: true,
+          source: "Open Exchange Rates (BCV)",
+          usd: vesRate,
+          eur: null,
+          fechaValor: undefined,
+          updatedAt: data.time_last_update_utc || new Date().toISOString(),
+        };
+      }
+    }
   } catch (fallbackError) {
     console.error("Error al obtener cotizaciones BCV:", fallbackError);
-    throw new Error("No se pudo obtener la cotización del BCV en ninguna fuente.");
   }
+
+  throw new Error("No se pudo obtener la cotización del BCV en ninguna fuente dentro del tiempo límite.");
 }

@@ -47,6 +47,11 @@ import {
   getTodayDateStr,
   getOneMonthExpiryFromToday,
 } from "../services/licenseService";
+import {
+  getStoredThermalPaperWidth,
+  saveThermalPaperWidth,
+  ThermalPaperWidth,
+} from "../utils/thermalPrinter";
 
 interface InitialSetupModalProps {
   isOpen: boolean;
@@ -78,6 +83,9 @@ export const InitialSetupModal: React.FC<InitialSetupModalProps> = ({
   const [selectedEdition, setSelectedEdition] = useState<"bodega" | "fiscal">(initialEdition);
   const [selectedPosMode, setSelectedPosMode] = useState<PosOperationalMode>(initialPosMode);
   const [unlockedWithMasterCode, setUnlockedWithMasterCode] = useState<boolean>(false);
+  const [thermalPaperWidth, setThermalPaperWidth] = useState<ThermalPaperWidth>(() =>
+    getStoredThermalPaperWidth()
+  );
 
   // Estado del Client ID y Validación de Licencia Remota (inicia vacío por defecto)
   const [clienteId, setClienteId] = useState<string>("");
@@ -310,6 +318,7 @@ export const InitialSetupModal: React.FC<InitialSetupModalProps> = ({
 
     // 1. Preparar base de datos limpia (0 artículos, 0 ventas, 0 movimientos, 0 fiados, 0 cierres) y guardar configuración
     prepararSistemaParaNuevoCliente("LIMPIO", config.rubro || "bodega", config);
+    saveThermalPaperWidth(thermalPaperWidth);
     saveStoredNegocioConfig(config);
     saveAppEdition(finalActiveEdition);
     savePosOperationalMode(selectedPosMode);
@@ -998,6 +1007,42 @@ export const InitialSetupModal: React.FC<InitialSetupModalProps> = ({
                         placeholder="¡Gracias por su compra! Conserve este comprobante."
                         className="w-full bg-[#11131a] border border-slate-700 rounded-lg px-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
                       />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-[#181b24] p-4 rounded-xl border border-slate-800 space-y-3">
+                  <h3 className="text-xs font-bold text-emerald-400 uppercase tracking-wider flex items-center gap-1.5">
+                    <Receipt className="w-4 h-4" /> Formato de Impresora Térmica
+                  </h3>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-300 mb-1.5">
+                      Ancho de Rollo de Impresora Térmica:
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setThermalPaperWidth("58mm")}
+                        className={`py-2 px-3 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                          thermalPaperWidth === "58mm"
+                            ? "bg-blue-600 text-white border-blue-400"
+                            : "bg-[#11131a] text-slate-400 border-slate-800 hover:text-white"
+                        }`}
+                      >
+                        Rollo 58mm (Mini / Portátil)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setThermalPaperWidth("80mm")}
+                        className={`py-2 px-3 rounded-lg text-xs font-bold border transition-all cursor-pointer ${
+                          thermalPaperWidth === "80mm"
+                            ? "bg-blue-600 text-white border-blue-400"
+                            : "bg-[#11131a] text-slate-400 border-slate-800 hover:text-white"
+                        }`}
+                      >
+                        Rollo 80mm (Mostrador Estándar)
+                      </button>
                     </div>
                   </div>
                 </div>

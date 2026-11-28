@@ -70,6 +70,7 @@ interface HeaderProps {
   soundEnabled?: boolean;
   onToggleSound?: () => void;
   onOpenCommandPalette?: () => void;
+  licenseDaysRemaining?: number;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -104,6 +105,7 @@ export const Header: React.FC<HeaderProps> = ({
   soundEnabled = true,
   onToggleSound,
   onOpenCommandPalette,
+  licenseDaysRemaining,
 }) => {
   const [isEditingBcv, setIsEditingBcv] = useState(false);
   const [tempBcvRate, setTempBcvRate] = useState(bcvRate.toString());
@@ -195,24 +197,23 @@ export const Header: React.FC<HeaderProps> = ({
 
   return (
     <header className="sticky top-0 z-40 w-full border-b border-white/60 faraday-glass-bar">
-      <div className="max-w-[1680px] mx-auto px-3 sm:px-4 lg:px-5 min-h-14 py-1.5 flex flex-wrap md:flex-nowrap items-center justify-between gap-2 lg:gap-3">
+      <div className="max-w-[1680px] mx-auto px-2.5 sm:px-4 lg:px-5 min-h-14 py-1.5 flex flex-wrap md:flex-nowrap items-center justify-between gap-2">
         {/* =================================================================== */}
         {/* ZONA 1 (IZQUIERDA): Marca, Edición y Estado de Conectividad */}
         {/* =================================================================== */}
-        <div className="flex items-center gap-2.5 shrink-0 min-w-0">
+        <div className="flex items-center gap-2 sm:gap-2.5 min-w-0 shrink-0">
           {/* Logo del Sistema */}
-          <div className="w-10 h-10 rounded-xl overflow-hidden border border-white/70 bg-white/60 p-0.5 shadow-sm shrink-0">
+          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl overflow-hidden border border-white/70 bg-white/60 p-0.5 shadow-sm shrink-0">
             <img
-              src="/src/assets/images/faraday_pos_dark_icon_1794172646016.jpg"
+              src="/app_icon.jpg"
               alt="Logo de FaradayPOS"
               className="w-full h-full object-cover rounded-[9px]"
-              referrerPolicy="no-referrer"
             />
           </div>
 
           {/* Nombre y Selector de Edición Directo */}
           <div className="flex flex-col min-w-0">
-            <div className="flex items-center gap-1.5 flex-nowrap">
+            <div className="flex items-center gap-1 sm:gap-1.5 flex-nowrap">
               <span className="font-extrabold text-sm sm:text-base text-[#222629] tracking-tight whitespace-nowrap">
                 FaradayPOS
               </span>
@@ -225,17 +226,19 @@ export const Header: React.FC<HeaderProps> = ({
                   id="btn-switch-edition"
                   onClick={onOpenEditionSelector}
                   title="Cambiar edición del sistema: Bodega o Fiscal SENIAT"
-                  className="flex items-center gap-1 text-xs font-bold px-2 py-0.5 rounded-md transition-colors border border-transparent hover:border-white/70 hover:bg-white/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-[#E09F3E] whitespace-nowrap shrink-0 cursor-pointer"
+                  className="flex items-center gap-1 text-xs font-bold px-1.5 sm:px-2 py-0.5 rounded-md transition-colors border border-transparent hover:border-white/70 hover:bg-white/50 focus:outline-none focus-visible:ring-1 focus-visible:ring-[#E09F3E] whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {currentEdition === "bodega" ? (
                     <>
                       <Store className="w-3.5 h-3.5 text-[#9A6310] shrink-0" />
-                      <span className="text-[#222629]">Bodega & Abasto</span>
+                      <span className="text-[#222629] hidden lg:inline">Bodega & Abasto</span>
+                      <span className="text-[#222629] lg:hidden">Bodega</span>
                     </>
                   ) : (
                     <>
                       <ShieldCheck className="w-3.5 h-3.5 text-[#248F78] shrink-0" />
-                      <span className="text-[#248F78]">Fiscal SENIAT</span>
+                      <span className="text-[#248F78] hidden lg:inline">Fiscal SENIAT</span>
+                      <span className="text-[#248F78] lg:hidden">Fiscal</span>
                     </>
                   )}
                   <ChevronDown className="w-3 h-3 text-[#5C646D] ml-0.5 shrink-0" />
@@ -263,8 +266,8 @@ export const Header: React.FC<HeaderProps> = ({
                   {isOfflineMode ? "Modo Local (Offline)" : "Servidor Local Activo"}
                 </span>
               </button>
-              <span className="text-[#5C646D]/50 hidden lg:inline" aria-hidden="true">/</span>
-              <span className="text-[10px] text-[#5C646D] font-mono hidden lg:inline">
+              <span className="text-[#5C646D]/50 hidden xl:inline" aria-hidden="true">/</span>
+              <span className="text-[10px] text-[#5C646D] font-mono hidden xl:inline">
                 Puerto :3000
               </span>
             </div>
@@ -274,9 +277,13 @@ export const Header: React.FC<HeaderProps> = ({
         {/* =================================================================== */}
         {/* ZONA 2 (CENTRAL): Widget Financiero de Tasa Oficial BCV */}
         {/* =================================================================== */}
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center shrink-0 order-3 sm:order-2 w-full sm:w-auto justify-center sm:justify-start">
           <div
-            className="flex items-center gap-2 bg-white/55 backdrop-blur-md border border-white/70 px-2.5 sm:px-3 py-1 rounded-xl shadow-[inset_0_1px_0_0_rgba(255,255,255,0.85)] whitespace-nowrap"
+            id="bcv-rate-widget"
+            onClick={() => {
+              if (!isEditingBcv) setIsEditingBcv(true);
+            }}
+            className="flex items-center justify-between sm:justify-start w-full sm:w-auto gap-2 bg-white/55 backdrop-blur-md border border-white/70 px-2.5 py-1 rounded-xl shadow-[inset_0_1px_0_0_rgba(255,255,255,0.85)] whitespace-nowrap"
             title={bcvFechaValor ? `Tasa Oficial BCV (${bcvFechaValor})` : "Tasa Oficial BCV"}
           >
             <div className="flex items-center gap-1.5">
@@ -289,14 +296,17 @@ export const Header: React.FC<HeaderProps> = ({
                     Tasa BCV
                   </span>
                   {bcvFechaValor && (
-                    <span className="text-[9px] text-[#5C646D] font-mono hidden xl:inline truncate max-w-[140px]">
+                    <span className="text-[9px] text-[#5C646D] font-mono hidden 2xl:inline truncate max-w-[130px]">
                       ({bcvFechaValor})
                     </span>
                   )}
                 </div>
 
                 {isEditingBcv ? (
-                  <div className="flex items-center gap-1 mt-0.5">
+                  <div
+                    className="flex items-center gap-1 mt-0.5"
+                    onClick={(e) => e.stopPropagation()}
+                  >
                     <input
                       ref={bcvInputRef}
                       id="input-bcv-rate"
@@ -326,7 +336,7 @@ export const Header: React.FC<HeaderProps> = ({
                       Bs. {bcvRate.toFixed(2)}
                     </span>
                     {bcvEurRate && bcvEurRate > 0 && (
-                      <span className="text-[10px] text-[#5C646D] font-mono tabular-nums hidden xl:inline whitespace-nowrap">
+                      <span className="text-[10px] text-[#5C646D] font-mono tabular-nums hidden 2xl:inline whitespace-nowrap">
                         · € {bcvEurRate.toFixed(2)}
                       </span>
                     )}
@@ -337,7 +347,10 @@ export const Header: React.FC<HeaderProps> = ({
 
             {/* Acciones del BCV: Sincronizar y Editar */}
             {!isEditingBcv && (
-              <div className="flex items-center gap-0.5 ml-1 border-l border-[#222629]/15 pl-1.5 shrink-0">
+              <div
+                className="flex items-center gap-0.5 ml-1 border-l border-[#222629]/15 pl-1.5 shrink-0"
+                onClick={(e) => e.stopPropagation()}
+              >
                 {onRefreshBcv && (
                   <button
                     id="btn-sync-bcv"
@@ -367,14 +380,14 @@ export const Header: React.FC<HeaderProps> = ({
         {/* =================================================================== */}
         {/* ZONA 3 (DERECHA): Acciones Operativas, Usuario & Menú Desplegable */}
         {/* =================================================================== */}
-        <div className="flex items-center gap-1.5 lg:gap-2 shrink-0">
+        <div className="flex items-center gap-1 sm:gap-1.5 xl:gap-2 shrink-0 order-2 sm:order-3 ml-auto sm:ml-0">
           {/* Selector de Modo Operativo (Solo Inventario vs SmartPOS) */}
           {onOpenPosModeSelector && (
             <button
               id="btn-pos-mode"
               onClick={onOpenPosModeSelector}
-              title="Cambiar Modo Operativo: Conectar terminal SmartPOS o Totalizar en Pantalla"
-              className={`hidden md:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+              title={`Modo Operativo: ${posMode === "inventory_only" ? "Solo Inventario" : "SmartPOS"}. Clic para cambiar.`}
+              className={`hidden lg:flex items-center gap-1.5 px-2 xl:px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all whitespace-nowrap shrink-0 cursor-pointer ${
                 posMode === "inventory_only"
                   ? "bg-white/50 text-[#222629] border-white/60 hover:bg-white/75 hover:border-[#E09F3E]/65"
                   : "bg-[#7B61C9]/15 text-[#7B61C9] border-[#7B61C9]/35 hover:bg-[#7B61C9]/25"
@@ -383,15 +396,15 @@ export const Header: React.FC<HeaderProps> = ({
               {posMode === "inventory_only" ? (
                 <>
                   <ShoppingCart className="w-3.5 h-3.5 text-[#9A6310] shrink-0" />
-                  <span className="font-mono">Solo Inventario</span>
+                  <span className="font-mono hidden 2xl:inline">Solo Inventario</span>
                 </>
               ) : (
                 <>
                   <Smartphone className="w-3.5 h-3.5 text-[#7B61C9] shrink-0" />
-                  <span className="font-mono">SmartPOS</span>
+                  <span className="font-mono hidden 2xl:inline">SmartPOS</span>
                 </>
               )}
-              <SlidersHorizontal className="w-3 h-3 text-[#5C646D] ml-0.5 shrink-0" />
+              <SlidersHorizontal className="w-3 h-3 text-[#5C646D] shrink-0" />
             </button>
           )}
 
@@ -401,12 +414,12 @@ export const Header: React.FC<HeaderProps> = ({
               id="btn-user-management"
               onClick={onOpenUserManagement}
               title={`Usuario Activo: ${currentUser?.nombre_completo || 'Usuario'} (${currentUser?.rol || 'CAJERO'}). Clic para cambiar cajero.`}
-              className="hidden lg:flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border border-white/60 bg-white/50 hover:bg-white/75 text-[#222629] transition-all cursor-pointer whitespace-nowrap shrink-0"
+              className="hidden md:flex items-center gap-1.5 px-2 xl:px-2.5 py-1.5 rounded-lg text-xs font-medium border border-white/60 bg-white/50 hover:bg-white/75 text-[#222629] transition-all cursor-pointer whitespace-nowrap shrink-0"
             >
               <div className="w-5 h-5 rounded-full bg-[#7B61C9]/20 border border-[#7B61C9]/45 flex items-center justify-center text-[10px] font-extrabold text-[#7B61C9] shrink-0">
                 {(currentUser?.nombre_completo || currentUser?.username || "U")[0].toUpperCase()}
               </div>
-              <span className="font-mono text-xs font-semibold truncate max-w-[75px]">
+              <span className="font-mono text-xs font-semibold truncate max-w-[75px] hidden xl:inline">
                 {currentUser?.username || "Cajero"}
               </span>
               <span className={`text-[9px] px-1.5 py-0.5 rounded font-mono uppercase font-bold shrink-0 faraday-keep-white ${
@@ -425,10 +438,10 @@ export const Header: React.FC<HeaderProps> = ({
               type="button"
               onClick={onOpenCommandPalette}
               title="Paleta de Comandos Rápidos (Ctrl + K o F2): buscar productos, vecinos, tasa o acciones"
-              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border border-white/65 bg-white/55 hover:bg-white/80 text-[#222629] transition-all cursor-pointer whitespace-nowrap shrink-0"
+              className="flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs font-semibold border border-white/65 bg-white/55 hover:bg-white/80 text-[#222629] transition-all cursor-pointer whitespace-nowrap shrink-0"
             >
               <Command className="w-3.5 h-3.5 text-[#9A6310] shrink-0" />
-              <span className="hidden xl:inline">Comandos</span>
+              <span className="hidden 2xl:inline">Comandos</span>
               <span className="text-[9.5px] font-mono font-bold px-1 py-0.2 rounded bg-black/5 text-[#5C646D] border border-black/10">
                 F2
               </span>
@@ -464,7 +477,7 @@ export const Header: React.FC<HeaderProps> = ({
               id="btn-tools-menu"
               type="button"
               onClick={() => setIsToolsOpen(!isToolsOpen)}
-              className={`flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`flex items-center gap-1.5 px-2 sm:px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 isToolsOpen
                   ? "bg-[#7B61C9] text-white faraday-keep-white border-[#7B61C9] shadow-md shadow-[#7B61C9]/30"
                   : "bg-white/55 text-[#222629] border-white/65 hover:bg-white/80"
@@ -472,13 +485,13 @@ export const Header: React.FC<HeaderProps> = ({
               title="Ajustes, respaldos, servidor y utilidades del sistema"
             >
               <Settings2 className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden sm:inline">Herramientas</span>
+              <span className="hidden lg:inline">Herramientas</span>
               <ChevronDown className={`w-3 h-3 shrink-0 transition-transform duration-200 ${isToolsOpen ? "rotate-180" : ""}`} />
             </button>
 
             {/* Dropdown Panel */}
             {isToolsOpen && (
-              <div className="absolute right-0 mt-2 w-72 rounded-xl faraday-glass-panel border border-white/75 shadow-2xl py-2 z-50 animate-in fade-in slide-in-from-top-2 duration-150">
+              <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-4.5rem)] overflow-y-auto rounded-xl faraday-glass-panel border border-white/75 shadow-2xl py-2 z-50 animate-in fade-in slide-in-from-top-2 duration-150">
                 {/* Categoría: Gestión del Negocio */}
                 {!isCashier && (
                   <>
@@ -635,8 +648,9 @@ export const Header: React.FC<HeaderProps> = ({
                   </button>
                 )}
 
-                {!isCashier && onOpenSubscriptionModal && (
+                {onOpenSubscriptionModal && (
                   <button
+                    id="btn-support-license"
                     type="button"
                     onClick={() => {
                       setIsToolsOpen(false);
@@ -648,10 +662,24 @@ export const Header: React.FC<HeaderProps> = ({
                       <CreditCard className="w-4 h-4 text-emerald-400" />
                       <div>
                         <div className="font-medium flex items-center gap-1.5">
-                          <span>Suscripción & Días Restantes</span>
-                          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                          <span>Soporte Técnico / Renovar Licencia</span>
+                          {typeof licenseDaysRemaining === "number" && (
+                            <span
+                              className={`text-[9.5px] font-mono font-bold px-1.5 py-0.2 rounded ${
+                                licenseDaysRemaining <= 5
+                                  ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                                  : "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                              }`}
+                            >
+                              {licenseDaysRemaining}d
+                            </span>
+                          )}
                         </div>
-                        <div className="text-[10px] text-slate-500">Estado de licencia, vigencia y soporte</div>
+                        <div className="text-[10px] text-slate-500">
+                          {typeof licenseDaysRemaining === "number"
+                            ? `Quedan ${licenseDaysRemaining} días • Contacto y Pago Móvil`
+                            : "Estado de licencia, vigencia y soporte directo"}
+                        </div>
                       </div>
                     </div>
                     <ChevronRight className="w-3.5 h-3.5 text-slate-600" />
@@ -774,7 +802,7 @@ export const Header: React.FC<HeaderProps> = ({
               <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                 <div className="flex items-center gap-2">
                   <div className="w-8 h-8 rounded-lg overflow-hidden border border-blue-400/40">
-                    <img src="/src/assets/images/faraday_pos_dark_icon_1794172646016.jpg" alt="Logo de FaradayPOS" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                    <img src="/app_icon.jpg" alt="Logo de FaradayPOS" className="w-full h-full object-cover" />
                   </div>
                   <div>
                     <h3 className="font-bold text-sm text-white">FaradayPOS</h3>
@@ -988,7 +1016,7 @@ export const Header: React.FC<HeaderProps> = ({
                   </button>
                 )}
 
-                {!isCashier && onOpenSubscriptionModal && (
+                {onOpenSubscriptionModal && (
                   <button
                     type="button"
                     onClick={() => {
@@ -998,7 +1026,10 @@ export const Header: React.FC<HeaderProps> = ({
                     className="w-full flex items-center gap-3 p-2.5 rounded-lg text-xs text-emerald-300 hover:bg-slate-800/80 cursor-pointer"
                   >
                     <CreditCard className="w-4 h-4 text-emerald-400" />
-                    <span className="font-semibold">Suscripción & Días Restantes</span>
+                    <span className="font-semibold">
+                      Soporte Técnico & Renovar Licencia
+                      {typeof licenseDaysRemaining === "number" ? ` (${licenseDaysRemaining}d)` : ""}
+                    </span>
                   </button>
                 )}
 

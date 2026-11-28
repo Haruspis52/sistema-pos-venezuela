@@ -1,12 +1,12 @@
 @echo off
-chcp 65001 > nul
+setlocal EnableExtensions
 title Actualizador del Sistema POS - Brayan Developer
 color 0B
 cls
 
 echo ===============================================================================
 echo               ACTUALIZADOR OFICIAL DEL SISTEMA PUNTO DE VENTA POS
-echo                         Sincronización con GitHub
+echo                         Sincronizacion con GitHub
 echo ===============================================================================
 echo.
 echo Fecha: %date%  -  Hora: %time%
@@ -15,52 +15,56 @@ echo.
 
 cd /d "%~dp0.."
 
-echo [1/4] Verificando conexión a Internet y repositorio Git...
+echo [1/4] Verificando conexion a Internet y repositorio Git...
 git status > nul 2>&1
-if %errorlevel% neq 0 (
-    color 0C
-    echo [ERROR] Esta carpeta no parece tener un repositorio Git inicializado o Git no esta instalado.
-    echo Asegúrate de tener Git para Windows instalado (https://git-scm.com).
-    echo.
-    pause
-    exit /b 1
-)
+if errorlevel 1 goto :GIT_MISSING
 
-echo [✓] Repositorio Git detectado correctamente.
+echo [OK] Repositorio Git detectado correctamente.
 echo.
 
-echo [2/4] Descargando las últimas actualizaciones y correcciones desde GitHub...
+echo [2/4] Descargando las ultimas actualizaciones y correcciones desde GitHub...
 git pull origin main
-if %errorlevel% neq 0 (
-    echo [AVISO] 'git pull origin main' falló o el branch principal tiene otro nombre (master).
-    echo Intentando 'git pull'...
-    git pull
-)
+if not errorlevel 1 goto :PULL_OK
+echo [AVISO] 'git pull origin main' fallo o el branch principal tiene otro nombre.
+echo Intentando 'git pull'...
+git pull
 
-echo [✓] Archivos de código actualizados.
+:PULL_OK
+echo [OK] Archivos de codigo actualizados.
 echo.
 
 echo [3/4] Verificando dependencias de Node.js...
 call npm install --no-audit --no-fund
-echo [✓] Dependencias al día.
+echo [OK] Dependencias al dia.
 echo.
 
-echo [4/4] Compilando la nueva versión del sistema...
+echo [4/4] Compilando la nueva version del sistema...
 call npm run build
-if %errorlevel% neq 0 (
-    color 0C
-    echo [ERROR] La compilación falló. Revisa los logs anteriores.
-    pause
-    exit /b 1
-)
+if errorlevel 1 goto :BUILD_FAILED
 
 echo.
 echo ===============================================================================
-echo                    ¡ACTUALIZACIÓN COMPLETADA CON ÉXITO!
-echo             El sistema POS ya cuenta con las últimas mejoras.
+echo                    ACTUALIZACION COMPLETADA CON EXITO!
+echo             El sistema POS ya cuenta con las ultimas mejoras.
 echo ===============================================================================
 echo.
 echo Tus productos, ventas y deudas de clientes permanecen intactos.
-echo Ya puedes iniciar el sistema con: scripts\iniciar_sistema.bat
+echo Ya puedes iniciar el sistema con: INICIAR_SISTEMA_NODEJS.bat
 echo.
 pause
+exit /b 0
+
+:GIT_MISSING
+color 0C
+echo [ERROR] Esta carpeta no parece tener un repositorio Git inicializado o Git no esta instalado.
+echo Asegurate de tener Git para Windows instalado: https://git-scm.com
+echo.
+pause
+exit /b 1
+
+:BUILD_FAILED
+color 0C
+echo [ERROR] La compilacion fallo. Revisa los logs anteriores.
+echo.
+pause
+exit /b 1

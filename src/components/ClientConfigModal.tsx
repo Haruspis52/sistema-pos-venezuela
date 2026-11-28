@@ -2,7 +2,6 @@ import React, { useState, useEffect } from "react";
 import {
   NegocioClienteConfig,
   RubroNegocio,
-  TipoAlicuotaIva,
 } from "../types";
 import {
   getStoredNegocioConfig,
@@ -10,20 +9,22 @@ import {
   verifyAdminPin,
   resetEntireApplication,
   getRemoteLicense,
+  prepararSistemaParaNuevoCliente,
 } from "../mockDb";
 import { autoRegisterBusinessInFirestore } from "../services/licenseService";
+import {
+  getStoredThermalPaperWidth,
+  saveThermalPaperWidth,
+  printThermalTicket,
+  ThermalPaperWidth,
+} from "../utils/thermalPrinter";
 import {
   Building2,
   Store,
   Receipt,
   Phone,
-  MapPin,
-  FileText,
-  DollarSign,
   Printer,
-  CheckCircle2,
   X,
-  Sparkles,
   Save,
   MessageCircle,
   Trash2,
@@ -31,6 +32,8 @@ import {
   ShieldAlert,
   KeyRound,
   Lock,
+  Layers,
+  Sparkles,
 } from "lucide-react";
 
 interface ClientConfigModalProps {
@@ -51,7 +54,11 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
   const [config, setConfig] = useState<NegocioClienteConfig>(() =>
     getStoredNegocioConfig()
   );
+  const [thermalWidth, setThermalWidth] = useState<ThermalPaperWidth>(() =>
+    getStoredThermalPaperWidth()
+  );
   const [showResetDialog, setShowResetDialog] = useState(false);
+  const [resetMode, setResetMode] = useState<"FACTORY" | "LIMPIO">("FACTORY");
   const [adminPinInput, setAdminPinInput] = useState("");
   const [resetError, setResetError] = useState("");
   const [isResetting, setIsResetting] = useState(false);
@@ -59,7 +66,9 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
   useEffect(() => {
     if (isOpen) {
       setConfig(getStoredNegocioConfig());
+      setThermalWidth(getStoredThermalPaperWidth());
       setShowResetDialog(false);
+      setResetMode("FACTORY");
       setAdminPinInput("");
       setResetError("");
       setIsResetting(false);
@@ -84,12 +93,73 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
     }
 
     setIsResetting(true);
+
+    if (resetMode === "LIMPIO") {
+      showToast("🧹 Vaciando ventas, fiados y productos demo (conservando licencia y datos del comercio)...");
+      setTimeout(() => {
+        saveStoredNegocioConfig(config);
+        prepararSistemaParaNuevoCliente("LIMPIO", config.rubro || "bodega", config);
+        window.location.reload();
+      }, 900);
+      return;
+    }
+
     showToast("🧹 Limpiando aplicación y restableciendo datos a estado de fábrica...");
 
     setTimeout(() => {
       resetEntireApplication();
       window.location.reload();
     }, 1200);
+  };
+
+  const handleTestThermalPrint = () => {
+    saveThermalPaperWidth(thermalWidth);
+    saveStoredNegocioConfig(config);
+    const totalUsd = 6.2;
+    const totalVes = Number((totalUsd * bcvRate).toFixed(2));
+    printThermalTicket(
+      {
+        id: "00-000453",
+        controlNum: "00-000453",
+        fecha: new Date().toISOString(),
+        cajero: "Administrador",
+        clienteNombre: "Consumidor Final",
+        clienteRif: "V-00000000",
+        metodoPago: "Efectivo / Pago Móvil",
+        tasaBcv: bcvRate,
+        items: [
+          {
+            nombre: "Harina PAN 1kg",
+            cantidad: 1,
+            precioUnitarioUsd: 1.4,
+            subtotalUsd: 1.4,
+            alicuotaIva: 0,
+          },
+          {
+            nombre: "Queso Blanco 500g",
+            cantidad: 1,
+            precioUnitarioUsd: 2.8,
+            subtotalUsd: 2.8,
+            alicuotaIva: 0,
+          },
+          {
+            nombre: "Refresco 1.5L",
+            cantidad: 1,
+            precioUnitarioUsd: 2.0,
+            subtotalUsd: 2.0,
+            alicuotaIva: 16,
+          },
+        ],
+        subtotalProductosUsd: 5.92,
+        baseExentaVes: Number((4.2 * bcvRate).toFixed(2)),
+        baseImponibleVes: Number((1.72 * bcvRate).toFixed(2)),
+        ivaVes: Number((0.28 * bcvRate).toFixed(2)),
+        igtfVes: 0,
+        totalUsd,
+        totalVes,
+      },
+      thermalWidth
+    );
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -103,6 +173,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
       return;
     }
 
+    saveThermalPaperWidth(thermalWidth);
     saveStoredNegocioConfig(config);
     onSaved(config);
 
@@ -120,7 +191,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
       });
     }
 
-    showToast(`✅ Datos del negocio "${config.nombreComercial}" guardados correctamente.`);
+    showToast(`✅ Datos del negocio "${config.nombreComercial}" y formato ${thermalWidth} guardados correctamente.`);
     onClose();
   };
 
@@ -141,7 +212,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
                 </span>
               </h2>
               <p className="text-xs text-[#5C646D]">
-                Personaliza el nombre, RIF, dirección, pie de ticket y configuración fiscal para tu cliente.
+                Personaliza el nombre, RIF, dirección, rollo térmico (58mm/80mm) y catálogo inicial de tu comercio.
               </p>
             </div>
           </div>
@@ -304,6 +375,44 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
 
                 <div className="sm:col-span-2">
                   <label className="block text-[11px] font-semibold text-slate-300 mb-1">
+                    Ancho de Rollo de Impresora Térmica (58mm / 80mm)
+                  </label>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setThermalWidth("58mm");
+                        saveThermalPaperWidth("58mm");
+                      }}
+                      className={`py-2 px-3 rounded-lg text-xs font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                        thermalWidth === "58mm"
+                          ? "bg-blue-600 text-white border-blue-400 shadow-sm"
+                          : "bg-slate-900 text-slate-400 border-slate-700 hover:text-white"
+                      }`}
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Rollo 58mm (Mini / Portátil)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setThermalWidth("80mm");
+                        saveThermalPaperWidth("80mm");
+                      }}
+                      className={`py-2 px-3 rounded-lg text-xs font-bold border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                        thermalWidth === "80mm"
+                          ? "bg-blue-600 text-white border-blue-400 shadow-sm"
+                          : "bg-slate-900 text-slate-400 border-slate-700 hover:text-white"
+                      }`}
+                    >
+                      <Printer className="w-3.5 h-3.5" />
+                      <span>Rollo 80mm (Mostrador Estándar)</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-semibold text-slate-300 mb-1">
                     Mensaje al Pie del Ticket (Garantía o Saludo)
                   </label>
                   <textarea
@@ -343,7 +452,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setConfig({ ...config, monedaDefecto: "USD" })}
-                      className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold border transition-all ${
+                      className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer ${
                         config.monedaDefecto === "USD"
                           ? "bg-emerald-600 text-white border-emerald-400"
                           : "bg-slate-900 text-slate-400 border-slate-700"
@@ -354,7 +463,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setConfig({ ...config, monedaDefecto: "VES" })}
-                      className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold border transition-all ${
+                      className={`flex-1 py-1.5 px-3 rounded-lg text-xs font-semibold border transition-all cursor-pointer ${
                         config.monedaDefecto === "VES"
                           ? "bg-amber-600 text-white border-amber-400"
                           : "bg-slate-900 text-slate-400 border-slate-700"
@@ -365,6 +474,40 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
                   </div>
                 </div>
               </div>
+            </div>
+
+            {/* Preparación Rápida de Catálogo (Vaciar Datos Demo sin perder Licencia) */}
+            <div className="p-3.5 rounded-xl bg-indigo-950/25 border border-indigo-800/50 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-start gap-2.5">
+                <div className="p-2 rounded-lg bg-indigo-500/15 text-indigo-300 mt-0.5 shrink-0">
+                  <Layers className="w-4 h-4" />
+                </div>
+                <div>
+                  <div className="text-xs font-bold text-indigo-200 flex items-center gap-1.5">
+                    <span>Vaciar Datos Demo (Catálogo en Blanco)</span>
+                    <span className="text-[10px] bg-indigo-900/60 text-indigo-200 px-1.5 py-0.5 rounded border border-indigo-700/50 font-mono">
+                      Conserva Licencia
+                    </span>
+                  </div>
+                  <div className="text-[11px] text-slate-400 leading-tight mt-0.5">
+                    Vacía las ventas, fiados y productos de prueba para dejar el inventario en blanco sin borrar su licencia ni los datos del negocio.
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setResetMode("LIMPIO");
+                  setShowResetDialog(true);
+                  setAdminPinInput("");
+                  setResetError("");
+                }}
+                className="px-3.5 py-2 rounded-xl text-xs font-bold bg-amber-600/20 hover:bg-amber-600/30 text-amber-300 border border-amber-700/60 flex items-center justify-center gap-1.5 transition-all shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5 text-amber-400" />
+                <span>Vaciar Datos Demo</span>
+              </button>
             </div>
 
             {/* Zona de Mantenimiento y Peligro: Restablecer / Limpiar App */}
@@ -388,6 +531,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
               <button
                 type="button"
                 onClick={() => {
+                  setResetMode("FACTORY");
                   setShowResetDialog(true);
                   setAdminPinInput("");
                   setResetError("");
@@ -403,13 +547,13 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
-                className="px-5 py-2.5 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-500 text-white shadow-lg shadow-blue-600/30 flex items-center gap-2 transition-all"
+                className="px-5 py-2.5 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-500 text-white shadow-lg shadow-blue-600/30 flex items-center gap-2 transition-all cursor-pointer"
               >
                 <Save className="w-4 h-4" />
                 <span>Guardar y Aplicar a Tickets</span>
@@ -419,9 +563,19 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
 
           {/* Columna Derecha: Vista previa en vivo del Ticket Térmico (5 cols) */}
           <div className="lg:col-span-5 flex flex-col">
-            <div className="text-xs font-bold text-slate-300 uppercase tracking-wider mb-2 flex items-center gap-2">
-              <Printer className="w-3.5 h-3.5 text-blue-400" />
-              <span>Vista Previa del Ticket Impreso</span>
+            <div className="flex items-center justify-between mb-2">
+              <div className="text-xs font-bold text-slate-300 uppercase tracking-wider flex items-center gap-2">
+                <Printer className="w-3.5 h-3.5 text-blue-400" />
+                <span>Vista Previa ({thermalWidth})</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleTestThermalPrint}
+                className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40 flex items-center gap-1 transition-all cursor-pointer"
+              >
+                <Printer className="w-3 h-3" />
+                <span>Probar Impresión {thermalWidth}</span>
+              </button>
             </div>
 
             <div className="bg-[#fffef7] text-[#111] font-mono text-[10px] p-4 rounded-xl shadow-lg border border-amber-200/80 leading-tight space-y-1.5 flex-1 select-none">
@@ -441,7 +595,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
                 Tel: {config.telefono || "0412-0000000"}
               </div>
               <div className="text-center text-[8.5px] font-bold text-gray-800">
-                SENIAT • Prov. SNAT/00071
+                SENIAT • Prov. SNAT/00071 • Papel {thermalWidth}
               </div>
 
               <div className="border-b border-dashed border-gray-400 my-1.5"></div>
@@ -518,7 +672,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
         </div>
       </div>
 
-      {/* DIÁLOGO DE SEGURIDAD PARA LIMPIEZA TOTAL CON PIN ADMIN */}
+      {/* DIÁLOGO DE SEGURIDAD PARA LIMPIEZA / PLANTILLA CON PIN ADMIN */}
       {showResetDialog && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/85 backdrop-blur-md p-4 animate-in fade-in duration-200">
           <div className="bg-[#15171e] border-2 border-rose-600/70 rounded-2xl w-full max-w-md shadow-2xl p-6 text-slate-100 relative overflow-hidden">
@@ -529,10 +683,16 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
               </div>
               <div>
                 <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  <span>¿Limpiar Aplicación por Completo?</span>
+                  <span>
+                    {resetMode === "LIMPIO"
+                      ? "¿Vaciar Datos Demo y Dejar Catálogo en Blanco?"
+                      : "¿Limpiar Aplicación por Completo?"}
+                  </span>
                 </h3>
                 <p className="text-xs text-rose-300/90 font-medium mt-0.5">
-                  Esta acción es irreversible y restablecerá la app a estado de fábrica.
+                  {resetMode === "FACTORY"
+                    ? "Esta acción es irreversible y restablecerá la app a estado de fábrica."
+                    : "Se reiniciarán las ventas, fiados y productos a cero conservando su licencia activa y datos del negocio."}
                 </p>
               </div>
             </div>
@@ -541,16 +701,24 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
             <div className="bg-rose-950/30 rounded-xl p-3 border border-rose-900/40 text-[11.5px] text-slate-300 space-y-1 mb-4">
               <div className="flex items-center gap-1.5 text-rose-300 font-semibold text-xs mb-1">
                 <AlertTriangle className="w-3.5 h-3.5" />
-                <span>Se eliminarán permanentemente de este equipo:</span>
+                <span>Acciones que se ejecutarán en este equipo:</span>
               </div>
-              <p>• Catálogo completo de productos e inventario</p>
-              <p>• Historial de ventas, facturas emitidas y tickets</p>
-              <p>• Libreta de fiados y clientes</p>
-              <p>• Reportes de cierre de caja (Z y X)</p>
-              <p>• Nombre comercial y personalización del negocio</p>
-              <div className="pt-1.5 text-[11px] text-slate-400 italic border-t border-rose-900/30">
-                Al terminar, el sistema volverá al asistente inicial de bienvenida como recién instalado.
-              </div>
+              {resetMode === "LIMPIO" && (
+                <>
+                  <p>• Inventario en blanco (0 productos) listo para cargar su catálogo</p>
+                  <p>• Historial de ventas, fiados y cierres reiniciados a cero</p>
+                  <p>• Se conserva su Licencia Client ID y datos del negocio</p>
+                </>
+              )}
+              {resetMode === "FACTORY" && (
+                <>
+                  <p>• Catálogo completo de productos e inventario</p>
+                  <p>• Historial de ventas, facturas emitidas y tickets</p>
+                  <p>• Libreta de fiados y clientes</p>
+                  <p>• Reportes de cierre de caja (Z y X)</p>
+                  <p>• Nombre comercial y personalización del negocio</p>
+                </>
+              )}
             </div>
 
             {/* Formulario de PIN del Administrador */}
@@ -593,7 +761,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
                   type="button"
                   onClick={() => setShowResetDialog(false)}
                   disabled={isResetting}
-                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                  className="px-4 py-2 rounded-xl text-xs font-semibold text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
                 >
                   Cancelar
                 </button>
@@ -603,7 +771,13 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
                   className="px-5 py-2.5 rounded-xl text-xs font-bold bg-rose-600 hover:bg-rose-500 text-white shadow-lg shadow-rose-600/30 flex items-center gap-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <Trash2 className="w-4 h-4" />
-                  <span>{isResetting ? "Limpiando..." : "Confirmar y Limpiar Todo"}</span>
+                  <span>
+                    {isResetting
+                      ? "Procesando..."
+                      : resetMode === "LIMPIO"
+                      ? "Confirmar y Vaciar Datos"
+                      : "Confirmar y Limpiar Todo"}
+                  </span>
                 </button>
               </div>
             </form>

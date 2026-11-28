@@ -441,12 +441,187 @@ export function calcularPMP(
   return parseFloat(nuevoPMP.toFixed(4));
 }
 
+/**
+ * Redondeo financiero exacto a 2 decimales (con Number.EPSILON)
+ * para evitar errores de punto flotante IEEE 754 (ej. 0.1 + 0.2 = 0.30000000000000004).
+ */
+export function roundCurrency(value: number): number {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round((num + Number.EPSILON) * 100) / 100;
+}
+
 // ============================================================================
-// CACHÉ EN MEMORIA Y ESCRITURA DIFERIDA EN LOCALSTORAGE (OPTIMIZACIÓN I/O)
+// CACHÉ EN MEMORIA, MULTI-VENTANA Y RESPALDO ESPEJO AUTOMÁTICO EN DISCO DURO
 // ============================================================================
 const memoryStorageCache = new Map<string, any>();
 const pendingStorageWrites = new Map<string, string>();
 let storageFlushTimer: ReturnType<typeof setTimeout> | null = null;
+let diskMirrorSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let lastMirroredPayloadStr: string = "";
+
+const MIRRORED_STORAGE_KEYS = [
+  STORAGE_KEY_PRODUCTS,
+  STORAGE_KEY_CATEGORIES,
+  STORAGE_KEY_MOVEMENTS,
+  STORAGE_KEY_SALES,
+  STORAGE_KEY_BCV_RATE,
+  STORAGE_KEY_CORRELATIVOS,
+  STORAGE_KEY_FIADOS,
+  STORAGE_KEY_CIERRES,
+  STORAGE_KEY_REMOTE_LICENSE,
+  STORAGE_KEY_POS_OPERATIONAL_MODE,
+  STORAGE_KEY_USERS,
+  "sqlite_negocio_cliente_config_v1",
+  "sqlite_initial_setup_completed_v1",
+  "sistema_edicion_activa",
+];
+
+function buildDiskMirrorPayload(): string | null {
+  try {
+    const keysPayload: Record<string, string> = {};
+    let count = 0;
+    for (const k of MIRRORED_STORAGE_KEYS) {
+      const raw = localStorage.getItem(k);
+      if (raw !== null) {
+        keysPayload[k] = raw;
+        count++;
+      }
+    }
+    if (count === 0) return null;
+    const body = JSON.stringify({ keys: keysPayload });
+    if (body === lastMirroredPayloadStr) {
+      return null;
+    }
+    return body;
+  } catch {
+    return null;
+  }
+}
+
+function flushDiskMirrorNow(useBeacon = false): void {
+  if (diskMirrorSyncTimer) {
+    clearTimeout(diskMirrorSyncTimer);
+    diskMirrorSyncTimer = null;
+  }
+  const body = buildDiskMirrorPayload();
+  if (!body) return;
+  lastMirroredPayloadStr = body;
+
+  if (useBeacon && typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
+    try {
+      const blob = new Blob([body], { type: "application/json" });
+      navigator.sendBeacon("/api/storage/snapshot", blob);
+      return;
+    } catch {}
+  }
+
+  fetch("/api/storage/snapshot", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body,
+    keepalive: useBeacon,
+  }).catch(() => {
+    // Permitir reintento en el siguiente ciclo si falló la red local
+    lastMirroredPayloadStr = "";
+  });
+}
+
+function scheduleDiskMirrorSync(): void {
+  if (typeof window === "undefined") return;
+  if (diskMirrorSyncTimer) {
+    clearTimeout(diskMirrorSyncTimer);
+  }
+  diskMirrorSyncTimer = setTimeout(() => {
+    diskMirrorSyncTimer = null;
+    flushDiskMirrorNow(false);
+  }, 4000);
+}
+
+/**
+ * Si el navegador perdió su localStorage (por limpieza de historial/caché),
+ * restaura automáticamente el respaldo espejo guardado en el disco duro del servidor.
+ */
+export async function restoreFromDiskSnapshotIfNeeded(): Promise<boolean> {
+  if (typeof window === "undefined") return false;
+  try {
+    const hasSetupDone = localStorage.getItem("sqlite_initial_setup_completed_v1") === "true";
+    const existingProductsRaw = localStorage.getItem(STORAGE_KEY_PRODUCTS);
+    const existingSalesRaw = localStorage.getItem(STORAGE_KEY_SALES);
+
+    let hasLocalData = false;
+    if (hasSetupDone) {
+      try {
+        const prods = existingProductsRaw ? JSON.parse(existingProductsRaw) : [];
+        const sales = existingSalesRaw ? JSON.parse(existingSalesRaw) : [];
+        if ((Array.isArray(prods) && prods.length > 0) || (Array.isArray(sales) && sales.length > 0)) {
+          hasLocalData = true;
+        }
+      } catch {}
+    }
+
+    if (hasLocalData) {
+      // Ya tiene datos locales activos; respaldar una copia fresca en disco en segundo plano
+      scheduleDiskMirrorSync();
+      return false;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const res = await fetch("/api/storage/snapshot", { signal: controller.signal });
+    clearTimeout(timer);
+
+    if (!res.ok) return false;
+    const data = await res.json();
+    if (!data?.found || !data?.keys || typeof data.keys !== "object") {
+      return false;
+    }
+
+    const keysMap = data.keys as Record<string, string>;
+    const snapProducts = keysMap[STORAGE_KEY_PRODUCTS] ? JSON.parse(keysMap[STORAGE_KEY_PRODUCTS]) : [];
+    const snapSales = keysMap[STORAGE_KEY_SALES] ? JSON.parse(keysMap[STORAGE_KEY_SALES]) : [];
+    const snapSetup = keysMap["sqlite_initial_setup_completed_v1"] === "true";
+
+    if (
+      !snapSetup &&
+      (!Array.isArray(snapProducts) || snapProducts.length === 0) &&
+      (!Array.isArray(snapSales) || snapSales.length === 0)
+    ) {
+      return false;
+    }
+
+    Object.entries(keysMap).forEach(([k, v]) => {
+      if (typeof v === "string") {
+        try {
+          localStorage.setItem(k, v);
+        } catch {}
+      }
+    });
+
+    memoryStorageCache.clear();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function tryRecoverFromQuotaExceeded(failedKey: string, serializedValue: string): void {
+  try {
+    // Recortar movimientos antiguos del Kardex en localStorage conservando los 1,200 más recientes
+    const rawMovs = localStorage.getItem(STORAGE_KEY_MOVEMENTS);
+    if (rawMovs) {
+      const parsedMovs = JSON.parse(rawMovs);
+      if (Array.isArray(parsedMovs) && parsedMovs.length > 1200) {
+        const trimmedMovs = parsedMovs.slice(-1200);
+        localStorage.setItem(STORAGE_KEY_MOVEMENTS, JSON.stringify(trimmedMovs));
+        memoryStorageCache.set(STORAGE_KEY_MOVEMENTS, trimmedMovs);
+      }
+    }
+    localStorage.setItem(failedKey, serializedValue);
+  } catch (retryErr) {
+    console.error(`[Estabilidad] No se pudo liberar cuota en localStorage para ${failedKey}:`, retryErr);
+  }
+}
 
 function flushPendingStorageWrites(): void {
   if (storageFlushTimer) {
@@ -458,14 +633,35 @@ function flushPendingStorageWrites(): void {
     try {
       localStorage.setItem(key, serialized);
     } catch (e) {
-      console.error(`Error persistiendo clave ${key}:`, e);
+      console.warn(`[Estabilidad] Cuota de localStorage alcanzada en ${key}, optimizando espacio...`, e);
+      tryRecoverFromQuotaExceeded(key, serialized);
     }
   });
   pendingStorageWrites.clear();
+  scheduleDiskMirrorSync();
 }
 
 if (typeof window !== "undefined") {
-  window.addEventListener("beforeunload", flushPendingStorageWrites);
+  window.addEventListener("beforeunload", () => {
+    flushPendingStorageWrites();
+    if (diskMirrorSyncTimer) {
+      flushDiskMirrorNow(true);
+    }
+  });
+
+  // Sincronización automática entre múltiples ventanas/pestañas abiertas del POS
+  window.addEventListener("storage", (event: StorageEvent) => {
+    if (!event.key) {
+      memoryStorageCache.clear();
+    } else {
+      memoryStorageCache.delete(event.key);
+    }
+    window.dispatchEvent(
+      new CustomEvent("faraday:storage-external-sync", {
+        detail: { key: event.key },
+      })
+    );
+  });
 }
 
 function scheduleCachedWrite<T>(key: string, value: T, immediate = false): void {
@@ -474,7 +670,12 @@ function scheduleCachedWrite<T>(key: string, value: T, immediate = false): void 
     const serialized = typeof value === "string" ? value : JSON.stringify(value);
     if (immediate) {
       pendingStorageWrites.delete(key);
-      localStorage.setItem(key, serialized);
+      try {
+        localStorage.setItem(key, serialized);
+      } catch {
+        tryRecoverFromQuotaExceeded(key, serialized);
+      }
+      scheduleDiskMirrorSync();
       return;
     }
     pendingStorageWrites.set(key, serialized);

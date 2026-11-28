@@ -3,17 +3,13 @@ import path from "path";
 import fs from "fs";
 import https from "https";
 import { exec } from "child_process";
-import { fileURLToPath } from "url";
-import { createServer as createViteServer } from "vite";
+import type { ViteDevServer } from "vite";
 import dotenv from "dotenv";
 import JSZip from "jszip";
 import { GoogleGenAI, Type } from "@google/genai";
 import { APP_VERSION, RELEASE_DATE, CURRENT_VERSION_INFO, DEFAULT_GITHUB_REPO } from "./src/version.ts";
 
 dotenv.config();
-
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
 
 const PORT = 3000;
 
@@ -94,7 +90,7 @@ function fetchBcvOfficialDirect(): Promise<{
 
 async function startServer() {
   const app = express();
-  let viteServer: Awaited<ReturnType<typeof createViteServer>> | null = null;
+  let viteServer: ViteDevServer | null = null;
   let httpServer: ReturnType<typeof app.listen> | null = null;
 
   const getLiveAppVersion = (): string => {
@@ -205,6 +201,77 @@ async function startServer() {
       arch: process.arch,
       uptimeSeconds: Math.floor(process.uptime()),
     });
+  });
+
+  // ===========================================================================
+  // RESPALDO ESPEJO AUTOMÁTICO EN DISCO DURO (datos_locales/db_snapshot.json)
+  // Protege contra el límite de 5MB de localStorage, limpiezas de navegador y apagones
+  // ===========================================================================
+  const localDataDir = path.join(process.cwd(), "datos_locales");
+  const snapshotFilePath = path.join(localDataDir, "db_snapshot.json");
+  const snapshotTmpPath = path.join(localDataDir, "db_snapshot.json.tmp");
+  let snapshotWriteChain: Promise<void> = Promise.resolve();
+
+  app.get("/api/storage/snapshot", async (_req, res) => {
+    try {
+      await snapshotWriteChain.catch(() => {});
+      if (!fs.existsSync(snapshotFilePath)) {
+        return res.json({ success: true, found: false });
+      }
+      const raw = await fs.promises.readFile(snapshotFilePath, "utf-8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.keys === "object" && parsed.keys !== null) {
+        return res.json({
+          success: true,
+          found: true,
+          keys: parsed.keys,
+          updatedAt: parsed.updatedAt || null,
+        });
+      }
+      return res.json({ success: true, found: false });
+    } catch (err: any) {
+      console.warn("[StorageMirror] Error leyendo snapshot local:", err?.message || err);
+      return res.json({ success: false, found: false });
+    }
+  });
+
+  app.post("/api/storage/snapshot", async (req, res) => {
+    try {
+      const keys = req.body?.keys;
+      if (!keys || typeof keys !== "object" || Array.isArray(keys)) {
+        return res.status(400).json({ success: false, error: "Payload inválido" });
+      }
+
+      const updatedAt = new Date().toISOString();
+      // JSON compacto (sin indentación) reduce ~40% el tamaño en disco y el tiempo de serialización
+      const payload = JSON.stringify({
+        version: getLiveAppVersion(),
+        updatedAt,
+        keys,
+      });
+
+      // Cola de escritura asíncrona atómica para no bloquear el hilo de Node.js ni colisionar en .tmp
+      const writeJob = snapshotWriteChain
+        .catch(() => {})
+        .then(async () => {
+          await fs.promises.mkdir(localDataDir, { recursive: true });
+          await fs.promises.writeFile(snapshotTmpPath, payload, "utf-8");
+          await fs.promises.rename(snapshotTmpPath, snapshotFilePath);
+        });
+      snapshotWriteChain = writeJob;
+      await writeJob;
+
+      return res.json({
+        success: true,
+        updatedAt,
+      });
+    } catch (err: any) {
+      console.warn("[StorageMirror] Error guardando snapshot en disco:", err?.message || err);
+      return res.status(500).json({
+        success: false,
+        error: err?.message || "No se pudo escribir el snapshot en disco",
+      });
+    }
   });
 
   // Clean Shutdown of Local Server & Node.js Process
@@ -526,12 +593,15 @@ async function startServer() {
     }
   });
 
-  // Real-time BCV exchange rates endpoint
-  app.get("/api/bcv", async (_req, res) => {
+  // Real-time BCV exchange rates endpoint with 15-minute memory cache & concurrent request deduplication
+  const BCV_CACHE_TTL_MS = 15 * 60 * 1000;
+  let bcvServerCache: { data: any; fetchedAt: number } | null = null;
+  let inFlightBcvFetch: Promise<any> | null = null;
+
+  const resolveFreshBcvRate = async () => {
     // 1. Prioridad: Consulta directa a la web oficial del Banco Central de Venezuela
     try {
-      const bcvData = await fetchBcvOfficialDirect();
-      return res.json(bcvData);
+      return await fetchBcvOfficialDirect();
     } catch (directErr) {
       console.warn("Fallo consulta directa bcv.org.ve, intentando DolarApi...", directErr);
     }
@@ -547,32 +617,55 @@ async function startServer() {
         const usdData = (await usdRes.json()) as any;
         const eurData = eurRes.ok ? ((await eurRes.json()) as any) : null;
 
-        return res.json({
+        return {
           success: true,
           source: "BCV Oficial (ve.dolarapi.com)",
           usd: usdData.promedio,
           eur: eurData?.promedio || null,
           fechaValor: usdData.fechaActualizacion || "",
           updatedAt: usdData.fechaActualizacion || new Date().toISOString(),
-        });
+        };
       }
     } catch (dolarApiErr) {
       console.warn("Fallo respaldo DolarApi, intentando Open Exchange...", dolarApiErr);
     }
 
     // 3. Respaldo secundario: Open Exchange Rates
+    const fallbackRes = await fetch("https://open.er-api.com/v6/latest/USD");
+    const fallbackData = (await fallbackRes.json()) as any;
+    return {
+      success: true,
+      source: "Open Exchange Rates (BCV)",
+      usd: fallbackData.rates?.VES,
+      eur: null,
+      fechaValor: "",
+      updatedAt: fallbackData.time_last_update_utc || new Date().toISOString(),
+    };
+  };
+
+  app.get("/api/bcv", async (req, res) => {
+    const force = String(req.query.force || "").toLowerCase() === "true";
+    const now = Date.now();
+
+    if (!force && bcvServerCache && now - bcvServerCache.fetchedAt < BCV_CACHE_TTL_MS) {
+      return res.json(bcvServerCache.data);
+    }
+
     try {
-      const fallbackRes = await fetch("https://open.er-api.com/v6/latest/USD");
-      const fallbackData = (await fallbackRes.json()) as any;
-      return res.json({
-        success: true,
-        source: "Open Exchange Rates (BCV)",
-        usd: fallbackData.rates?.VES,
-        eur: null,
-        fechaValor: "",
-        updatedAt: fallbackData.time_last_update_utc || new Date().toISOString(),
-      });
+      if (!inFlightBcvFetch) {
+        inFlightBcvFetch = resolveFreshBcvRate().finally(() => {
+          inFlightBcvFetch = null;
+        });
+      }
+      const bcvData = await inFlightBcvFetch;
+      if (bcvData && bcvData.usd > 0) {
+        bcvServerCache = { data: bcvData, fetchedAt: Date.now() };
+      }
+      return res.json(bcvData);
     } catch (fallbackErr) {
+      if (bcvServerCache) {
+        return res.json(bcvServerCache.data);
+      }
       return res.status(502).json({
         error: "No se pudo obtener la cotizacion del BCV en ninguna fuente.",
       });
@@ -1545,6 +1638,7 @@ FORMA DE PAGO:                                    ${sale.metodo_pago || "Efectiv
 
   // Vite middleware for development vs static build for production
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     viteServer = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
@@ -1552,8 +1646,25 @@ FORMA DE PAGO:                                    ${sale.metodo_pago || "Efectiv
     app.use(viteServer.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
+    app.use(
+      "/assets",
+      express.static(path.join(distPath, "assets"), {
+        maxAge: "7d",
+        immutable: true,
+      })
+    );
+    app.use(
+      express.static(distPath, {
+        maxAge: "1h",
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith("index.html")) {
+            res.setHeader("Cache-Control", "no-cache");
+          }
+        },
+      })
+    );
     app.get("*", (_req, res) => {
+      res.setHeader("Cache-Control", "no-cache");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

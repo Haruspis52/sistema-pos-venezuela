@@ -206,8 +206,8 @@ export const UserManagementModal: React.FC<UserManagementModalProps> = ({
         {/* Header */}
         <div className="bg-gradient-to-r from-indigo-950/60 via-[#181a24] to-[#12141c] p-5 border-b border-slate-800 flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center text-white shadow-lg shadow-indigo-900/30 shrink-0">
-              <Users className="w-6 h-6 text-white" />
+            <div className="w-11 h-11 rounded-2xl bg-gradient-to-br from-[#7B61C9] to-[#5B43AB] border border-white/70 ring-1 ring-[#7B61C9]/20 flex items-center justify-center text-white faraday-keep-white shadow-lg shadow-[#7B61C9]/20 shrink-0">
+              <Users className="w-5 h-5 text-white faraday-keep-white drop-shadow-sm" />
             </div>
             <div>
               <div className="flex items-center gap-2">

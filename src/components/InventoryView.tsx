@@ -71,7 +71,7 @@ interface InventoryViewProps {
   showToast?: (msg: string) => void;
 }
 
-export const InventoryView: React.FC<InventoryViewProps> = ({
+export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
   products,
   categories,
   bcvRate,
@@ -2156,4 +2156,4 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
       )}
     </div>
   );
-};
+});

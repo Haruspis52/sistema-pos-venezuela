@@ -277,9 +277,9 @@ export const UserProfileLoginModal: React.FC<UserProfileLoginModalProps> = ({
 
               {/* Display de PIN */}
               <div className="space-y-2">
-                <label className="text-xs font-semibold text-slate-300 block text-center">
+                <label className="text-xs font-semibold text-[#5C646D] block text-center">
                   Ingrese PIN de Seguridad para{" "}
-                  <span className="text-amber-300 font-bold">{selectedUser.nombre_completo}</span>:
+                  <span className="text-[#222629] font-extrabold">{selectedUser.nombre_completo}</span>:
                 </label>
 
                 <div className="relative max-w-xs mx-auto">
@@ -386,8 +386,8 @@ export const UserProfileLoginModal: React.FC<UserProfileLoginModalProps> = ({
               {showMasterCodeModal && selectedUser.rol === "ADMIN" && (
                 <div className="bg-amber-950/30 border border-amber-500/30 rounded-xl p-4 text-xs space-y-3">
                   <div className="flex items-center justify-between">
-                    <div className="flex items-center gap-2 font-bold text-amber-300">
-                      <ShieldCheck className="w-4 h-4 text-amber-400" />
+                    <div className="flex items-center gap-2 font-bold text-[#9A6310]">
+                      <ShieldCheck className="w-4 h-4 text-[#9A6310]" />
                       <span>Acceso de Emergencia con Código Maestro</span>
                     </div>
                     <button
@@ -397,13 +397,13 @@ export const UserProfileLoginModal: React.FC<UserProfileLoginModalProps> = ({
                         setMasterCodeInput("");
                         setErrorMsg(null);
                       }}
-                      className="text-slate-400 hover:text-white font-bold p-1 cursor-pointer"
+                      className="text-[#5C646D] hover:text-[#222629] font-bold p-1 cursor-pointer"
                     >
                       ✕
                     </button>
                   </div>
 
-                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                  <p className="text-[11px] text-[#5C646D] leading-relaxed">
                     Si perdió el PIN de la cuenta Administrador, ingrese el código maestro de recuperación para acceder al sistema:
                   </p>
 
@@ -424,7 +424,7 @@ export const UserProfileLoginModal: React.FC<UserProfileLoginModalProps> = ({
                       placeholder="Código maestro..."
                       autoFocus
                       autoComplete="off"
-                      className="w-full bg-[#0e1017] border border-slate-700 focus:border-amber-500 rounded-xl px-3 py-2.5 text-sm text-white text-center font-mono font-bold tracking-widest focus:outline-none"
+                      className="w-full bg-white/80 border border-white/85 focus:border-[#E09F3E] rounded-xl px-3 py-2.5 text-sm text-[#222629] text-center font-mono font-bold tracking-widest focus:outline-none shadow-inner"
                     />
 
                     <button

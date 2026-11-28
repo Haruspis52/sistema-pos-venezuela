@@ -218,7 +218,11 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
   };
 
   const whatsappLink = `https://wa.me/584129264885?text=${encodeURIComponent(
-    `Hola, adjunto el comprobante de Pago Móvil de la suscripción del Sistema POS:\n\n• Negocio: ${clientLicense.nombre_negocio || "Comercio"}\n• RIF: ${clientLicense.rif_cedula || "N/A"}\n• Edición: ${currentEdition === "bodega" ? "Bodega y Mostrador" : "Fiscal SENIAT"}\n• Monto Pagado: $${montoUsd} USD (Bs. ${montoVes.toFixed(2)})\n• ID Licencia: ${clientLicense.cliente_id}\n\nPor favor registrar la acreditación en el sistema. ¡Gracias!`
+    `Hola, adjunto el comprobante de Pago Móvil de la suscripción de FaradayPOS:\n\n• Negocio: ${clientLicense.nombre_negocio || "Comercio"}\n• RIF: ${clientLicense.rif_cedula || "N/A"}\n• Edición: ${currentEdition === "bodega" ? "Bodega y Mostrador" : "Fiscal SENIAT"}\n• Monto Pagado: $${montoUsd} USD (Bs. ${montoVes.toFixed(2)})\n• ID Licencia: ${clientLicense.cliente_id}\n\nPor favor registrar la renovación en el sistema. ¡Gracias!`
+  )}`;
+
+  const supportWhatsappLink = `https://wa.me/584129264885?text=${encodeURIComponent(
+    `Hola Soporte Técnico FaradayPOS, solicito asistencia para mi comercio:\n\n• Negocio: ${clientLicense.nombre_negocio || "Comercio"}\n• ID Licencia: ${clientLicense.cliente_id}\n• Edición: ${currentEdition === "bodega" ? "Bodega y Mostrador" : "Fiscal SENIAT"}\n• Consulta / Solicitud: `
   )}`;
 
   return (
@@ -241,7 +245,7 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
             <div>
               <div className="flex items-center gap-2 flex-wrap">
                 <h2 className="text-lg sm:text-xl font-extrabold text-white tracking-tight">
-                  Información de Suscripción & Licencia
+                  Soporte Técnico & Renovación de Licencia
                 </h2>
                 <span className={`text-[10px] font-mono font-bold px-2.5 py-0.5 rounded-full uppercase flex items-center gap-1 border ${
                   licenseStatus.status === "SUSPENDIDO"
@@ -255,7 +259,7 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
-                Estado de la licencia, tarifas por edición y datos oficiales de Pago Móvil.
+                Contacto directo de soporte técnico, estado de su vigencia y datos oficiales de Pago Móvil.
               </p>
             </div>
           </div>
@@ -443,30 +447,30 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
           </div>
 
           {/* ================================================================= */}
-          {/* TARJETA 3: Reporte de Pago (04129264885) & Sincronización Sheets */}
+          {/* TARJETA 3: Soporte Técnico Directo, Reporte de Pago & Sincronización */}
           {/* ================================================================= */}
           <div className="bg-[#141720] p-4 sm:p-5 rounded-2xl border border-slate-800 space-y-4">
             <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
               <span className="text-[11px] font-bold text-slate-300 uppercase tracking-wider flex items-center gap-1.5">
                 <MessageCircle className="w-3.5 h-3.5 text-emerald-400" />
-                3. Reporte de Pago & Comprobación
+                3. Soporte Técnico Directo & Renovación ({PAGO_MOVIL.numeroReporte})
               </span>
               <span className="text-[11px] font-mono text-emerald-400 font-bold">
-                WhatsApp: {PAGO_MOVIL.numeroReporte}
+                Atención Directa: {PAGO_MOVIL.numeroReporte}
               </span>
             </div>
 
-            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+            <div className="flex flex-col gap-3">
               <div className="space-y-0.5">
                 <p className="text-xs text-white font-semibold">
-                  Notificar al WhatsApp oficial ({PAGO_MOVIL.numeroReporte}):
+                  Canales Oficiales de Renovación y Asistencia Técnica:
                 </p>
                 <p className="text-[11px] text-slate-400">
-                  Envíe su captura de Pago Móvil para que el administrador actualice la fecha en Google Sheets.
+                  Notifique su Pago Móvil para extender su fecha de corte o solicite soporte técnico directo, y luego pulse <strong>Comprobar Licencia</strong> para actualizar su vigencia al instante.
                 </p>
               </div>
 
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2">
                 <a
                   href={whatsappLink}
                   target="_blank"
@@ -474,8 +478,19 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
                   className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-md shadow-emerald-950/50 cursor-pointer"
                 >
                   <MessageCircle className="w-4 h-4" />
-                  <span>Notificar Pago</span>
+                  <span>Notificar Pago de Renovación</span>
                   <ExternalLink className="w-3 h-3" />
+                </a>
+
+                <a
+                  href={supportWhatsappLink}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-4 py-2 bg-[#7B61C9] hover:bg-[#684EB5] text-white faraday-keep-white border border-[#7B61C9] font-bold rounded-xl text-xs transition flex items-center justify-center gap-1.5 shadow-md shadow-[#7B61C9]/30 cursor-pointer"
+                >
+                  <Phone className="w-3.5 h-3.5 text-white faraday-keep-white" />
+                  <span className="faraday-keep-white">Contactar Soporte Técnico</span>
+                  <ExternalLink className="w-3 h-3 text-white faraday-keep-white" />
                 </a>
 
                 <button
@@ -483,7 +498,7 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
                   onClick={handleSyncWithGoogleSheets}
                   disabled={isSyncing}
                   className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 hover:text-white font-semibold rounded-xl text-xs transition flex items-center gap-1.5 border border-slate-700 cursor-pointer"
-                  title="Comprobar si el administrador ya actualizó la fecha de la licencia"
+                  title="Comprobar si el administrador ya actualizó la fecha de la licencia en Firebase"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? "animate-spin text-emerald-400" : ""}`} />
                   <span>{isSyncing ? "Comprobando..." : "Comprobar Licencia"}</span>

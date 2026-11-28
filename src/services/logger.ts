@@ -10,9 +10,18 @@ class SystemLogger {
   private currentRoute: string = "inicio";
   private isCapturing: boolean = false;
   private isInitialized: boolean = false;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private hasPendingSave: boolean = false;
 
   constructor() {
     this.loadFromStorage();
+    if (typeof window !== "undefined") {
+      window.addEventListener("beforeunload", () => {
+        if (this.hasPendingSave) {
+          this.flushStorageNow();
+        }
+      });
+    }
   }
 
   private loadFromStorage(): void {
@@ -30,7 +39,12 @@ class SystemLogger {
     }
   }
 
-  private saveToStorage(): void {
+  private flushStorageNow(): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.hasPendingSave = false;
     try {
       localStorage.setItem(STORAGE_KEY_LOGS, JSON.stringify(this.logs));
     } catch (e) {
@@ -42,6 +56,18 @@ class SystemLogger {
         } catch {}
       }
     }
+  }
+
+  private saveToStorage(immediate = false): void {
+    if (immediate) {
+      this.flushStorageNow();
+      return;
+    }
+    this.hasPendingSave = true;
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.flushStorageNow();
+    }, 450);
   }
 
   private notify(): void {

@@ -1,7 +1,12 @@
-import React, { useState, useMemo, useEffect, useDeferredValue } from "react";
+import React, { useState, useMemo, useEffect, useRef, useDeferredValue, Suspense } from "react";
 import { Producto, CartItem, FiadoCliente, CierreCajaRecord, WizarPosTransactionResult, Venta, PosOperationalMode, SystemUser } from "../types";
-import { WizarPosModal } from "./WizarPosModal";
-import { WizarPosConfigModal } from "./WizarPosConfigModal";
+
+const WizarPosModal = React.lazy(() =>
+  import("./WizarPosModal").then((m) => ({ default: m.WizarPosModal }))
+);
+const WizarPosConfigModal = React.lazy(() =>
+  import("./WizarPosConfigModal").then((m) => ({ default: m.WizarPosConfigModal }))
+);
 import {
   useResizableColumns,
   ColumnResizeHandle,
@@ -72,7 +77,17 @@ import {
   saveStoredCurrentUser,
   authenticateUserByPin,
   getStoredNegocioConfig,
+  verifyAdminPin,
+  roundCurrency,
 } from "../mockDb";
+import {
+  printThermalTicket,
+  ventaToThermalTicketData,
+  getStoredThermalPaperWidth,
+  saveThermalPaperWidth,
+  ThermalPaperWidth,
+  ThermalTicketData,
+} from "../utils/thermalPrinter";
 
 export interface PausedCartAccount {
   id: string;
@@ -86,7 +101,9 @@ interface BodegaEditionViewProps {
   sales?: Venta[];
   bcvRate: number;
   onUpdateProductStock?: (productId: number, newStock: number) => void;
+  onBatchDeductStock?: (deductions: Array<{ productId: number; quantity: number }>) => void;
   onRecordSale?: (sale: Venta) => void;
+  onVoidSale?: (saleId: number, motivo: string, autorizador?: string) => void;
   showToast: (msg: string) => void;
   posMode?: PosOperationalMode;
   onTogglePosMode?: (mode: PosOperationalMode) => void;
@@ -109,7 +126,9 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
   sales = [],
   bcvRate,
   onUpdateProductStock,
+  onBatchDeductStock,
   onRecordSale,
+  onVoidSale,
   showToast,
   posMode = "inventory_only",
   onTogglePosMode,
@@ -388,12 +407,75 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
   const [nextUserPin, setNextUserPin] = useState<string>("");
   const [authError, setAuthError] = useState<string>("");
 
+  // Thermal Printer Width (58mm / 80mm) & Quick Void Sale Modal in Bodega
+  const [thermalPaperWidth, setThermalPaperWidth] = useState<ThermalPaperWidth>(() =>
+    getStoredThermalPaperWidth()
+  );
+  const [saleToVoidInBodega, setSaleToVoidInBodega] = useState<Venta | null>(null);
+  const [voidReasonBodega, setVoidReasonBodega] = useState<string>("Devolución de mercancía en mostrador");
+  const [voidAdminPinBodega, setVoidAdminPinBodega] = useState<string>("");
+  const [voidErrorBodega, setVoidErrorBodega] = useState<string>("");
+
+  const handleSelectThermalWidth = (w: ThermalPaperWidth) => {
+    setThermalPaperWidth(w);
+    saveThermalPaperWidth(w);
+  };
+
+  const canAuthorizeVoidDirect = currentUser
+    ? currentUser.rol === "ADMIN" || currentUser.rol === "SUPERVISOR"
+    : false;
+
+  const handleConfirmVoidSaleInBodega = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!saleToVoidInBodega || !onVoidSale) return;
+    if (!voidReasonBodega.trim()) {
+      setVoidErrorBodega("Indica el motivo de la anulación o devolución.");
+      return;
+    }
+    if (!canAuthorizeVoidDirect) {
+      if (!voidAdminPinBodega.trim()) {
+        setVoidErrorBodega("Ingresa el PIN de Administrador o Supervisor para autorizar.");
+        return;
+      }
+      if (!verifyAdminPin(voidAdminPinBodega.trim())) {
+        setVoidErrorBodega("PIN de Administrador incorrecto.");
+        return;
+      }
+    }
+    onVoidSale(
+      saleToVoidInBodega.id,
+      voidReasonBodega.trim(),
+      canAuthorizeVoidDirect
+        ? `${currentUser?.nombre_completo} (${currentUser?.rol})`
+        : "Autorizado con PIN Admin"
+    );
+    // Refresh fiadosList in case a Fiado sale was voided
+    setFiadosList(getStoredFiados());
+    setSaleToVoidInBodega(null);
+    setVoidAdminPinBodega("");
+    setVoidErrorBodega("");
+  };
+
+  const isProcessingCheckoutRef = useRef(false);
+
   useEffect(() => {
     if (currentUser) {
       setCajeroNombre(currentUser.nombre_completo);
       setNextUserSelectedId(currentUser.id);
     }
   }, [currentUser]);
+
+  // Sincronizar Cuaderno de Fiados y Cierres de Caja entre múltiples ventanas abiertas
+  useEffect(() => {
+    const handleExternalSync = () => {
+      setFiadosList(getStoredFiados());
+      setCierresHistory(getStoredCierresCaja());
+    };
+    window.addEventListener("faraday:storage-external-sync", handleExternalSync);
+    return () => {
+      window.removeEventListener("faraday:storage-external-sync", handleExternalSync);
+    };
+  }, []);
 
   // Quick categories for bodegas
   const categoriesList = useMemo(() => {
@@ -457,25 +539,34 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
 
   const fiadosPagination = usePagination(filteredFiados, 50, "bodega_fiados");
 
+  // Índice O(1) del carrito para evitar cart.find() en cada tarjeta de producto
+  const cartByProductId = useMemo(() => {
+    const map = new Map<number, CartItem>();
+    for (const item of cart) {
+      map.set(item.producto.id, item);
+    }
+    return map;
+  }, [cart]);
+
   // Cart Calculations
   const cartTotalUsd = useMemo(() => {
-    return Number(cart.reduce((sum, item) => sum + item.subtotal, 0).toFixed(2));
+    return roundCurrency(cart.reduce((sum, item) => sum + item.subtotal, 0));
   }, [cart]);
 
   const cartTotalVes = useMemo(() => {
-    return cartTotalUsd * bcvRate;
+    return roundCurrency(cartTotalUsd * bcvRate);
   }, [cartTotalUsd, bcvRate]);
 
   // Effective checkout totals (allows customizing the total to charge, e.g. products + previous debt abono)
   const effectiveTotalUsd = useMemo(() => {
     if (typeof customTotalUsd === "number" && !isNaN(customTotalUsd) && customTotalUsd > 0) {
-      return customTotalUsd;
+      return roundCurrency(customTotalUsd);
     }
     return cartTotalUsd;
   }, [customTotalUsd, cartTotalUsd]);
 
   const effectiveTotalVes = useMemo(() => {
-    return effectiveTotalUsd * bcvRate;
+    return roundCurrency(effectiveTotalUsd * bcvRate);
   }, [effectiveTotalUsd, bcvRate]);
 
   const isTotalCustomized = useMemo(() => {
@@ -722,6 +813,7 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
     isNewFiadoModalOpen ||
     Boolean(selectedFiadoDetail) ||
     Boolean(selectedCierreDetail) ||
+    Boolean(saleToVoidInBodega) ||
     isCierreAuthModalOpen ||
     isClearHistoryConfirmOpen ||
     showWizarPosModal ||
@@ -985,85 +1077,101 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
       return;
     }
 
-    // Deduct stock
-    if (onUpdateProductStock) {
-      cart.forEach((item) => {
-        onUpdateProductStock(
-          item.producto.id,
-          item.producto.stock_actual - item.cantidad
+    if (isProcessingCheckoutRef.current) return;
+    isProcessingCheckoutRef.current = true;
+
+    try {
+      // Deduct stock in a single batch update (avoids N re-renders & N localStorage serializations)
+      if (onBatchDeductStock) {
+        onBatchDeductStock(
+          cart.map((item) => ({
+            productId: item.producto.id,
+            quantity: item.cantidad,
+          }))
         );
-      });
-    }
+      } else if (onUpdateProductStock) {
+        cart.forEach((item) => {
+          onUpdateProductStock(
+            item.producto.id,
+            Number((item.producto.stock_actual - item.cantidad).toFixed(3))
+          );
+        });
+      }
 
-    const ticket = {
-      id: `TKT-${Math.floor(1000 + Math.random() * 9000)}`,
-      fecha: new Date().toLocaleString("es-VE"),
-      items: [...cart],
-      totalUsd: effectiveTotalUsd,
-      totalVes: effectiveTotalVes,
-      subtotalProductosUsd: cartTotalUsd,
-      montoAjustado: isTotalCustomized,
-      metodo: `Punto de Venta SmartPOS (${posResult.tipo_tarjeta || "Tarjeta"})`,
-      clienteNombre: "Cliente de Mostrador",
-      ref: posResult.referencia,
-      posMetadata: {
-        banco: posResult.banco_emisor,
-        tarjetaTipo: posResult.tipo_tarjeta,
-        ultimos4: posResult.tarjeta_ultimos4,
-        aprobacion: posResult.codigo_aprobacion,
-        lote: posResult.lote,
-        terminal: posResult.terminal,
-      },
-    };
-
-    if (onRecordSale) {
-      const nowStr = new Date().toISOString().slice(0, 19).replace("T", " ");
-      const ventaRecord: Venta = {
-        id: Date.now(),
-        numero_factura: ticket.id,
-        numero_control: `CTRL-${ticket.id}`,
-        fecha_hora: nowStr,
-        fecha: nowStr.split(" ")[0],
-        cliente_rif: "V-00000000-0",
-        cliente_nombre: ticket.clienteNombre,
-        tasa_bcv: bcvRate,
-        metodo_pago: ticket.metodo,
-        moneda_pago: "VES",
-        base_imponible_usd: 0,
-        base_imponible_ves: 0,
-        base_exenta_usd: ticket.totalUsd,
-        base_exenta_ves: ticket.totalVes,
-        iva_usd: 0,
-        iva_ves: 0,
-        aplica_igtf: false,
-        igtf_usd: 0,
-        igtf_ves: 0,
-        total_usd: ticket.totalUsd,
-        total_ves: ticket.totalVes,
-        total: ticket.totalUsd,
-        monto_pagado: ticket.totalVes,
-        cambio: 0,
-        usuario: currentUser ? `${currentUser.nombre_completo} (${currentUser.rol === "ADMIN" ? "Administrador" : "Cajero"})` : "SmartPOS Bodega",
-        items: cart.map((c) => ({
-          producto_id: c.producto.id,
-          nombre: c.producto.nombre,
-          cantidad: c.cantidad,
-          precio_unitario: c.precio_unitario,
-          subtotal: c.subtotal,
-          alicuota_iva: 0,
-          es_exento: true,
-        })),
+      const ticket = {
+        id: `TKT-${Math.floor(1000 + Math.random() * 9000)}`,
+        fecha: new Date().toLocaleString("es-VE"),
+        items: [...cart],
+        totalUsd: effectiveTotalUsd,
+        totalVes: effectiveTotalVes,
+        subtotalProductosUsd: cartTotalUsd,
+        montoAjustado: isTotalCustomized,
+        metodo: `Punto de Venta SmartPOS (${posResult.tipo_tarjeta || "Tarjeta"})`,
+        clienteNombre: "Cliente de Mostrador",
+        ref: posResult.referencia,
+        posMetadata: {
+          banco: posResult.banco_emisor,
+          tarjetaTipo: posResult.tipo_tarjeta,
+          ultimos4: posResult.tarjeta_ultimos4,
+          aprobacion: posResult.codigo_aprobacion,
+          lote: posResult.lote,
+          terminal: posResult.terminal,
+        },
       };
-      onRecordSale(ventaRecord);
-    }
 
-    setCompletedSaleTicket(ticket);
-    setCart([]);
-    setIsPayModalOpen(false);
-    setCustomTotalUsd("");
-    setShowWizarPosModal(false);
-    playCashRegisterSound();
-    showToast(`✅ Cobro SmartPOS APROBADO: Ref #${posResult.referencia}`);
+      if (onRecordSale) {
+        const nowStr = new Date().toISOString().slice(0, 19).replace("T", " ");
+        const ventaRecord: Venta = {
+          id: Date.now(),
+          numero_factura: ticket.id,
+          numero_control: `CTRL-${ticket.id}`,
+          fecha_hora: nowStr,
+          fecha: nowStr.split(" ")[0],
+          cliente_rif: "V-00000000-0",
+          cliente_nombre: ticket.clienteNombre,
+          tasa_bcv: bcvRate,
+          metodo_pago: ticket.metodo,
+          moneda_pago: "VES",
+          base_imponible_usd: 0,
+          base_imponible_ves: 0,
+          base_exenta_usd: ticket.totalUsd,
+          base_exenta_ves: ticket.totalVes,
+          iva_usd: 0,
+          iva_ves: 0,
+          aplica_igtf: false,
+          igtf_usd: 0,
+          igtf_ves: 0,
+          total_usd: ticket.totalUsd,
+          total_ves: ticket.totalVes,
+          total: ticket.totalUsd,
+          monto_pagado: ticket.totalVes,
+          cambio: 0,
+          usuario: currentUser ? `${currentUser.nombre_completo} (${currentUser.rol === "ADMIN" ? "Administrador" : "Cajero"})` : "SmartPOS Bodega",
+          items: cart.map((c) => ({
+            producto_id: c.producto.id,
+            nombre: c.producto.nombre,
+            cantidad: c.cantidad,
+            precio_unitario: roundCurrency(c.precio_unitario),
+            subtotal: roundCurrency(c.subtotal),
+            alicuota_iva: 0,
+            es_exento: true,
+          })),
+        };
+        onRecordSale(ventaRecord);
+      }
+
+      setCompletedSaleTicket(ticket);
+      setCart([]);
+      setIsPayModalOpen(false);
+      setCustomTotalUsd("");
+      setShowWizarPosModal(false);
+      playCashRegisterSound();
+      showToast(`✅ Cobro SmartPOS APROBADO: Ref #${posResult.referencia}`);
+    } finally {
+      setTimeout(() => {
+        isProcessingCheckoutRef.current = false;
+      }, 350);
+    }
   };
 
   // Complete Sale
@@ -1076,218 +1184,234 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
       return;
     }
 
-    let clienteFiadoNombre = "";
-    if (selectedPaymentMethod === "FIADO") {
-      let targetFiadoId = selectedFiadoClienteId;
+    if (isProcessingCheckoutRef.current) return;
+    isProcessingCheckoutRef.current = true;
 
-      // Si el usuario estaba escribiendo un nuevo vecino y presionó directamente "Confirmar Cobro"
-      if (!targetFiadoId && isInlineCreatingFiado && inlineFiadoNombre.trim()) {
-        const newFiado: FiadoCliente = {
-          id: `fia-${Date.now()}`,
-          nombre: inlineFiadoNombre.trim(),
-          telefono: inlineFiadoTelefono.trim() || "N/A",
-          direccion: inlineFiadoDireccion.trim() || "Sector Local",
-          limite_credito_usd: 9999,
-          saldo_deuda_usd: 0,
-          saldo_deuda_ves: 0,
-          ultimo_movimiento: new Date().toLocaleString("es-VE"),
-          historial: [],
-        };
-        targetFiadoId = newFiado.id;
-        const updated = [newFiado, ...fiadosList];
-        setFiadosList(updated);
-        saveFiados(updated);
-        setSelectedFiadoClienteId(newFiado.id);
-      }
+    try {
+      let clienteFiadoNombre = "";
+      if (selectedPaymentMethod === "FIADO") {
+        let targetFiadoId = selectedFiadoClienteId;
 
-      if (!targetFiadoId) {
-        showToast("⚠️ Selecciona o registra el vecino a quien le vas a fiar");
-        return;
-      }
-      const cliente = fiadosList.find((f) => f.id === targetFiadoId) || (inlineFiadoNombre.trim() ? { nombre: inlineFiadoNombre.trim() } : null);
-      if (!cliente) return;
-      clienteFiadoNombre = cliente.nombre;
-
-      // Update fiado record
-      const nuevoMov = {
-        id: `mov-${Date.now()}`,
-        fecha: new Date().toLocaleString("es-VE"),
-        tipo: "CARGO_VENTA" as const,
-        concepto:
-          cart.map((c) => `${c.cantidad}x ${c.producto.nombre}`).join(", ") +
-          (isTotalCustomized ? ` (Monto ajustado: $${effectiveTotalUsd.toFixed(2)})` : ""),
-        monto_usd: effectiveTotalUsd,
-        monto_ves: effectiveTotalVes,
-        tasa_bcv: bcvRate,
-      };
-
-      const updatedFiados = fiadosList.map((f) => {
-        if (f.id === targetFiadoId) {
-          const newSaldoUsd = f.saldo_deuda_usd + effectiveTotalUsd;
-          return {
-            ...f,
-            saldo_deuda_usd: newSaldoUsd,
-            saldo_deuda_ves: newSaldoUsd * bcvRate,
+        // Si el usuario estaba escribiendo un nuevo vecino y presionó directamente "Confirmar Cobro"
+        if (!targetFiadoId && isInlineCreatingFiado && inlineFiadoNombre.trim()) {
+          const newFiado: FiadoCliente = {
+            id: `fia-${Date.now()}`,
+            nombre: inlineFiadoNombre.trim(),
+            telefono: inlineFiadoTelefono.trim() || "N/A",
+            direccion: inlineFiadoDireccion.trim() || "Sector Local",
+            limite_credito_usd: 9999,
+            saldo_deuda_usd: 0,
+            saldo_deuda_ves: 0,
             ultimo_movimiento: new Date().toLocaleString("es-VE"),
-            historial: [nuevoMov, ...f.historial],
+            historial: [],
           };
+          targetFiadoId = newFiado.id;
+          const updated = [newFiado, ...fiadosList];
+          setFiadosList(updated);
+          saveFiados(updated);
+          setSelectedFiadoClienteId(newFiado.id);
         }
-        return f;
-      });
 
-      setFiadosList(updatedFiados);
-      saveFiados(updatedFiados);
-    }
+        if (!targetFiadoId) {
+          showToast("⚠️ Selecciona o registra el vecino a quien le vas a fiar");
+          return;
+        }
+        const cliente = fiadosList.find((f) => f.id === targetFiadoId) || (inlineFiadoNombre.trim() ? { nombre: inlineFiadoNombre.trim() } : null);
+        if (!cliente) return;
+        clienteFiadoNombre = cliente.nombre;
 
-    // Deduct stock
-    if (onUpdateProductStock) {
-      cart.forEach((item) => {
-        onUpdateProductStock(
-          item.producto.id,
-          item.producto.stock_actual - item.cantidad
+        // Update fiado record
+        const nuevoMov = {
+          id: `mov-${Date.now()}`,
+          fecha: new Date().toLocaleString("es-VE"),
+          tipo: "CARGO_VENTA" as const,
+          concepto:
+            cart.map((c) => `${c.cantidad}x ${c.producto.nombre}`).join(", ") +
+            (isTotalCustomized ? ` (Monto ajustado: $${effectiveTotalUsd.toFixed(2)})` : ""),
+          monto_usd: effectiveTotalUsd,
+          monto_ves: effectiveTotalVes,
+          tasa_bcv: bcvRate,
+        };
+
+        const updatedFiados = fiadosList.map((f) => {
+          if (f.id === targetFiadoId) {
+            const newSaldoUsd = roundCurrency(f.saldo_deuda_usd + effectiveTotalUsd);
+            return {
+              ...f,
+              saldo_deuda_usd: newSaldoUsd,
+              saldo_deuda_ves: roundCurrency(newSaldoUsd * bcvRate),
+              ultimo_movimiento: new Date().toLocaleString("es-VE"),
+              historial: [nuevoMov, ...f.historial],
+            };
+          }
+          return f;
+        });
+
+        setFiadosList(updatedFiados);
+        saveFiados(updatedFiados);
+      }
+
+      // Deduct stock in a single batch update (avoids N re-renders & N localStorage serializations)
+      if (onBatchDeductStock) {
+        onBatchDeductStock(
+          cart.map((item) => ({
+            productId: item.producto.id,
+            quantity: item.cantidad,
+          }))
         );
-      });
-    }
+      } else if (onUpdateProductStock) {
+        cart.forEach((item) => {
+          onUpdateProductStock(
+            item.producto.id,
+            Number((item.producto.stock_actual - item.cantidad).toFixed(3))
+          );
+        });
+      }
 
-    // Calculate change
-    let vueltoUsd = 0;
-    let vueltoVes = 0;
-    if (
-      selectedPaymentMethod === "EFECTIVO_USD" &&
-      typeof cashGivenUsd === "number" &&
-      cashGivenUsd > effectiveTotalUsd
-    ) {
-      vueltoUsd = cashGivenUsd - effectiveTotalUsd;
-      vueltoVes = vueltoUsd * bcvRate;
-    } else if (
-      selectedPaymentMethod === "EFECTIVO_VES" &&
-      typeof cashGivenVes === "number" &&
-      cashGivenVes > effectiveTotalVes
-    ) {
-      vueltoVes = cashGivenVes - effectiveTotalVes;
-      vueltoUsd = vueltoVes / bcvRate;
-    }
+      // Calculate change
+      let vueltoUsd = 0;
+      let vueltoVes = 0;
+      if (
+        selectedPaymentMethod === "EFECTIVO_USD" &&
+        typeof cashGivenUsd === "number" &&
+        cashGivenUsd > effectiveTotalUsd
+      ) {
+        vueltoUsd = roundCurrency(cashGivenUsd - effectiveTotalUsd);
+        vueltoVes = roundCurrency(vueltoUsd * bcvRate);
+      } else if (
+        selectedPaymentMethod === "EFECTIVO_VES" &&
+        typeof cashGivenVes === "number" &&
+        cashGivenVes > effectiveTotalVes
+      ) {
+        vueltoVes = roundCurrency(cashGivenVes - effectiveTotalVes);
+        vueltoUsd = roundCurrency(vueltoVes / bcvRate);
+      }
 
-    const isMixedBodegaPayment =
-      selectedPaymentMethod === "EFECTIVO_USD" &&
-      typeof cashGivenUsd === "number" &&
-      cashGivenUsd > 0 &&
-      cashGivenUsd < effectiveTotalUsd;
+      const isMixedBodegaPayment =
+        selectedPaymentMethod === "EFECTIVO_USD" &&
+        typeof cashGivenUsd === "number" &&
+        cashGivenUsd > 0 &&
+        cashGivenUsd < effectiveTotalUsd;
 
-    const mixedRemainderUsd = isMixedBodegaPayment
-      ? parseFloat((effectiveTotalUsd - (cashGivenUsd as number)).toFixed(2))
-      : 0;
-    const mixedRemainderVes = isMixedBodegaPayment
-      ? parseFloat((mixedRemainderUsd * bcvRate).toFixed(2))
-      : 0;
+      const mixedRemainderUsd = isMixedBodegaPayment
+        ? roundCurrency(effectiveTotalUsd - (cashGivenUsd as number))
+        : 0;
+      const mixedRemainderVes = isMixedBodegaPayment
+        ? roundCurrency(mixedRemainderUsd * bcvRate)
+        : 0;
 
-    const ticket = {
-      id: `TKT-${Math.floor(1000 + Math.random() * 9000)}`,
-      fecha: new Date().toLocaleString("es-VE"),
-      items: [...cart],
-      totalUsd: effectiveTotalUsd,
-      totalVes: effectiveTotalVes,
-      subtotalProductosUsd: cartTotalUsd,
-      montoAjustado: isTotalCustomized,
-      metodo: isMixedBodegaPayment
-        ? `Pago Mixto ($${(cashGivenUsd as number).toFixed(2)} + Bs. ${mixedRemainderVes.toFixed(2)})`
-        : selectedPaymentMethod === "EFECTIVO_USD"
-        ? "Efectivo Divisas ($)"
-        : selectedPaymentMethod === "EFECTIVO_VES"
-        ? "Efectivo Bolívares (Bs.)"
-        : selectedPaymentMethod === "PAGO_MOVIL"
-        ? "Pago Móvil"
-        : selectedPaymentMethod === "PUNTO_VENTA"
-        ? "Punto de Venta Manual"
-        : selectedPaymentMethod === "ZELLE"
-        ? "Zelle"
-        : `Fiado (${clienteFiadoNombre})`,
-      pagoUsd: typeof cashGivenUsd === "number" ? cashGivenUsd : undefined,
-      vueltoUsd: vueltoUsd > 0 ? vueltoUsd : undefined,
-      vueltoVes: vueltoVes > 0 ? vueltoVes : undefined,
-      clienteNombre: clienteFiadoNombre || "Cliente de Mostrador",
-      ref:
-        selectedPaymentMethod === "PAGO_MOVIL"
-          ? pagoMovilRef
+      const ticket = {
+        id: `TKT-${Math.floor(1000 + Math.random() * 9000)}`,
+        fecha: new Date().toLocaleString("es-VE"),
+        items: [...cart],
+        totalUsd: effectiveTotalUsd,
+        totalVes: effectiveTotalVes,
+        subtotalProductosUsd: cartTotalUsd,
+        montoAjustado: isTotalCustomized,
+        metodo: isMixedBodegaPayment
+          ? `Pago Mixto ($${(cashGivenUsd as number).toFixed(2)} + Bs. ${mixedRemainderVes.toFixed(2)})`
+          : selectedPaymentMethod === "EFECTIVO_USD"
+          ? "Efectivo Divisas ($)"
+          : selectedPaymentMethod === "EFECTIVO_VES"
+          ? "Efectivo Bolívares (Bs.)"
+          : selectedPaymentMethod === "PAGO_MOVIL"
+          ? "Pago Móvil"
           : selectedPaymentMethod === "PUNTO_VENTA"
-          ? puntoManualRef
-          : undefined,
-    };
-
-    if (onRecordSale) {
-      const nowStr = new Date().toISOString().slice(0, 19).replace("T", " ");
-      const ventaRecord: Venta = {
-        id: Date.now(),
-        numero_factura: ticket.id,
-        numero_control: `CTRL-${ticket.id}`,
-        fecha_hora: nowStr,
-        fecha: nowStr.split(" ")[0],
-        cliente_rif: "V-00000000-0",
-        cliente_nombre: ticket.clienteNombre,
-        tasa_bcv: bcvRate,
-        metodo_pago: isMixedBodegaPayment ? "Pago Mixto ($ + Bs)" : ticket.metodo,
-        moneda_pago: isMixedBodegaPayment ? "VES" : selectedPaymentMethod === "EFECTIVO_USD" || selectedPaymentMethod === "ZELLE" ? "USD" : "VES",
-        base_imponible_usd: 0,
-        base_imponible_ves: 0,
-        base_exenta_usd: ticket.totalUsd,
-        base_exenta_ves: ticket.totalVes,
-        iva_usd: 0,
-        iva_ves: 0,
-        aplica_igtf: false,
-        igtf_usd: 0,
-        igtf_ves: 0,
-        total_usd: ticket.totalUsd,
-        total_ves: ticket.totalVes,
-        total: ticket.totalUsd,
-        monto_pagado: ticket.totalVes,
-        cambio: 0,
-        estado: "ACTIVA",
-        pagos_mixtos: isMixedBodegaPayment
-          ? [
-              {
-                metodo: "Divisas en Efectivo ($)",
-                moneda: "USD",
-                monto_usd: cashGivenUsd as number,
-                monto_ves: parseFloat(((cashGivenUsd as number) * bcvRate).toFixed(2)),
-                aplica_igtf: false,
-              },
-              {
-                metodo: "Restante en Bolívares (Bs.)",
-                moneda: "VES",
-                monto_usd: mixedRemainderUsd,
-                monto_ves: mixedRemainderVes,
-                aplica_igtf: false,
-              },
-            ]
-          : undefined,
-        usuario: currentUser ? `${currentUser.nombre_completo} (${currentUser.rol === "ADMIN" ? "Administrador" : "Cajero"})` : "Mostrador Bodega",
-        items: cart.map((c) => ({
-          producto_id: c.producto.id,
-          nombre: c.producto.nombre,
-          cantidad: c.cantidad,
-          precio_unitario: c.precio_unitario,
-          subtotal: c.subtotal,
-          alicuota_iva: 0,
-          es_exento: true,
-        })),
+          ? "Punto de Venta Manual"
+          : selectedPaymentMethod === "ZELLE"
+          ? "Zelle"
+          : `Fiado (${clienteFiadoNombre})`,
+        pagoUsd: typeof cashGivenUsd === "number" ? roundCurrency(cashGivenUsd) : undefined,
+        vueltoUsd: vueltoUsd > 0 ? vueltoUsd : undefined,
+        vueltoVes: vueltoVes > 0 ? vueltoVes : undefined,
+        clienteNombre: clienteFiadoNombre || "Cliente de Mostrador",
+        ref:
+          selectedPaymentMethod === "PAGO_MOVIL"
+            ? pagoMovilRef
+            : selectedPaymentMethod === "PUNTO_VENTA"
+            ? puntoManualRef
+            : undefined,
       };
-      onRecordSale(ventaRecord);
-    }
 
-    setCompletedSaleTicket(ticket);
-    setCart([]);
-    setIsPayModalOpen(false);
-    setCustomTotalUsd("");
-    setIsInlineCreatingFiado(false);
-    setInlineFiadoNombre("");
-    setInlineFiadoTelefono("");
-    setInlineFiadoDireccion("");
-    setCashGivenUsd("");
-    setCashGivenVes("");
-    setPagoMovilRef("");
-    setPuntoManualRef("");
-    playCashRegisterSound();
-    showToast(`✅ Venta registrada con éxito (${ticket.id})`);
+      if (onRecordSale) {
+        const nowStr = new Date().toISOString().slice(0, 19).replace("T", " ");
+        const ventaRecord: Venta = {
+          id: Date.now(),
+          numero_factura: ticket.id,
+          numero_control: `CTRL-${ticket.id}`,
+          fecha_hora: nowStr,
+          fecha: nowStr.split(" ")[0],
+          cliente_rif: "V-00000000-0",
+          cliente_nombre: ticket.clienteNombre,
+          tasa_bcv: bcvRate,
+          metodo_pago: isMixedBodegaPayment ? "Pago Mixto ($ + Bs)" : ticket.metodo,
+          moneda_pago: isMixedBodegaPayment ? "VES" : selectedPaymentMethod === "EFECTIVO_USD" || selectedPaymentMethod === "ZELLE" ? "USD" : "VES",
+          base_imponible_usd: 0,
+          base_imponible_ves: 0,
+          base_exenta_usd: ticket.totalUsd,
+          base_exenta_ves: ticket.totalVes,
+          iva_usd: 0,
+          iva_ves: 0,
+          aplica_igtf: false,
+          igtf_usd: 0,
+          igtf_ves: 0,
+          total_usd: ticket.totalUsd,
+          total_ves: ticket.totalVes,
+          total: ticket.totalUsd,
+          monto_pagado: ticket.totalVes,
+          cambio: 0,
+          estado: "ACTIVA",
+          pagos_mixtos: isMixedBodegaPayment
+            ? [
+                {
+                  metodo: "Divisas en Efectivo ($)",
+                  moneda: "USD",
+                  monto_usd: roundCurrency(cashGivenUsd as number),
+                  monto_ves: roundCurrency((cashGivenUsd as number) * bcvRate),
+                  aplica_igtf: false,
+                },
+                {
+                  metodo: "Restante en Bolívares (Bs.)",
+                  moneda: "VES",
+                  monto_usd: mixedRemainderUsd,
+                  monto_ves: mixedRemainderVes,
+                  aplica_igtf: false,
+                },
+              ]
+            : undefined,
+          usuario: currentUser ? `${currentUser.nombre_completo} (${currentUser.rol === "ADMIN" ? "Administrador" : "Cajero"})` : "Mostrador Bodega",
+          items: cart.map((c) => ({
+            producto_id: c.producto.id,
+            nombre: c.producto.nombre,
+            cantidad: c.cantidad,
+            precio_unitario: roundCurrency(c.precio_unitario),
+            subtotal: roundCurrency(c.subtotal),
+            alicuota_iva: 0,
+            es_exento: true,
+          })),
+        };
+        onRecordSale(ventaRecord);
+      }
+
+      setCompletedSaleTicket(ticket);
+      setCart([]);
+      setIsPayModalOpen(false);
+      setCustomTotalUsd("");
+      setIsInlineCreatingFiado(false);
+      setInlineFiadoNombre("");
+      setInlineFiadoTelefono("");
+      setInlineFiadoDireccion("");
+      setCashGivenUsd("");
+      setCashGivenVes("");
+      setPagoMovilRef("");
+      setPuntoManualRef("");
+      playCashRegisterSound();
+      showToast(`✅ Venta registrada con éxito (${ticket.id})`);
+    } finally {
+      setTimeout(() => {
+        isProcessingCheckoutRef.current = false;
+      }, 350);
+    }
   };
 
   // Add new neighbor to Fiado book with optional initial debt
@@ -1859,7 +1983,7 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
                 >
                   {mostradorPagination.paginatedItems.map((p, idx) => {
                     const priceVes = p.precio_venta * bcvRate;
-                    const inCart = cart.find((c) => c.producto.id === p.id);
+                    const inCart = cartByProductId.get(p.id);
                     const minStock = p.stock_minimo || 5;
                     const isOutOfStock = p.stock_actual <= 0;
                     const isLowStock = !isOutOfStock && p.stock_actual <= minStock;
@@ -2029,7 +2153,7 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
                     <tbody className="divide-y divide-slate-800/60">
                       {mostradorPagination.paginatedItems.map((p, idx) => {
                         const priceVes = p.precio_venta * bcvRate;
-                        const inCart = cart.find((c) => c.producto.id === p.id);
+                        const inCart = cartByProductId.get(p.id);
                         return (
                           <tr
                             key={`bodega-row-${p.id}-${idx}`}
@@ -3073,6 +3197,145 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
                     <span>Guardar y Cerrar caja</span>
                   </button>
                 </div>
+              </div>
+
+              {/* 3. Ventas Recientes del Turno (Reimpresión Térmica 58mm/80mm y Anulación / Devolución Rápida con Reintegro de Stock) */}
+              <div className="p-4 bg-[#0e1017] rounded-2xl border border-slate-800 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h4 className="text-xs font-bold text-white flex items-center gap-2">
+                      <Receipt className="w-4 h-4 text-[#248F78]" />
+                      <span>3. Ventas del Turno Actual (Reimprimir Ticket o Anular / Devolver Venta)</span>
+                    </h4>
+                    <p className="text-[11px] text-slate-400 mt-0.5">
+                      Al anular una venta se reintegran automáticamente los productos al stock, se descuenta de la caja del turno y, si fue fiado, se rebaja de la libreta del vecino.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-[10px] font-mono">
+                    <span className="text-slate-400">Rollo Térmico:</span>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectThermalWidth("58mm")}
+                      className={`px-2 py-0.5 rounded border cursor-pointer ${
+                        thermalPaperWidth === "58mm"
+                          ? "bg-[#E09F3E] text-[#222629] border-white/60 font-extrabold"
+                          : "bg-slate-900 text-slate-400 border-slate-700"
+                      }`}
+                    >
+                      58mm
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSelectThermalWidth("80mm")}
+                      className={`px-2 py-0.5 rounded border cursor-pointer ${
+                        thermalPaperWidth === "80mm"
+                          ? "bg-[#E09F3E] text-[#222629] border-white/60 font-extrabold"
+                          : "bg-slate-900 text-slate-400 border-slate-700"
+                      }`}
+                    >
+                      80mm
+                    </button>
+                  </div>
+                </div>
+
+                {sales.length === 0 ? (
+                  <div className="text-center py-6 text-xs text-slate-500 border border-dashed border-slate-800 rounded-xl">
+                    Aún no se han registrado ventas en este turno.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto max-h-64 rounded-xl border border-slate-800">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-[#14161f] text-slate-400 uppercase font-mono text-[10px] sticky top-0 z-10 border-b border-slate-800">
+                        <tr>
+                          <th className="py-2 px-3">Ticket / Hora</th>
+                          <th className="py-2 px-3">Cliente / Artículos</th>
+                          <th className="py-2 px-3">Método de Pago</th>
+                          <th className="py-2 px-3 text-right">Monto ($ / Bs.)</th>
+                          <th className="py-2 px-3 text-center">Estado / Acciones</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800/60 font-mono">
+                        {sales.slice(0, 15).map((s) => {
+                          const isVoided = s.estado === "ANULADA";
+                          return (
+                            <tr
+                              key={s.id}
+                              className={isVoided ? "opacity-65 bg-rose-950/15" : "hover:bg-slate-800/35"}
+                            >
+                              <td className="py-2 px-3 whitespace-nowrap">
+                                <div className={`font-bold ${isVoided ? "line-through text-rose-400" : "text-white"}`}>
+                                  {s.numero_factura}
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  {s.fecha_hora || s.fecha}
+                                </div>
+                              </td>
+                              <td className="py-2 px-3 font-sans max-w-[260px]">
+                                <div className="font-bold text-slate-200 truncate">
+                                  {s.cliente_nombre || "Cliente de Mostrador"}
+                                </div>
+                                <div className="text-[10px] text-slate-400 truncate">
+                                  {(s.items || []).map((i) => `${i.cantidad}x ${i.nombre}`).join(", ")}
+                                </div>
+                              </td>
+                              <td className="py-2 px-3 font-sans whitespace-nowrap">
+                                <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-800 text-slate-200 border border-slate-700">
+                                  {s.metodo_pago}
+                                </span>
+                              </td>
+                              <td className="py-2 px-3 text-right whitespace-nowrap">
+                                <div className={`font-extrabold ${isVoided ? "line-through text-rose-400" : "text-[#9A6310]"}`}>
+                                  ${(s.total_usd || 0).toFixed(2)}
+                                </div>
+                                <div className="text-[10px] text-slate-400">
+                                  Bs. {(s.total_ves || 0).toFixed(2)}
+                                </div>
+                              </td>
+                              <td className="py-2 px-3 text-center font-sans whitespace-nowrap">
+                                <div className="flex items-center justify-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const tData = ventaToThermalTicketData(s, bcvRate);
+                                      printThermalTicket(tData, thermalPaperWidth);
+                                    }}
+                                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                    title={`Imprimir en rollo térmico (${thermalPaperWidth})`}
+                                  >
+                                    <Printer className="w-3 h-3" />
+                                    <span>Ticket</span>
+                                  </button>
+                                  {isVoided ? (
+                                    <span className="px-2 py-0.5 rounded text-[10px] font-bold bg-rose-950/90 text-rose-300 border border-rose-700/50">
+                                      ANULADA
+                                    </span>
+                                  ) : (
+                                    onVoidSale && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setSaleToVoidInBodega(s);
+                                          setVoidReasonBodega("Devolución de mercancía en mostrador");
+                                          setVoidAdminPinBodega("");
+                                          setVoidErrorBodega("");
+                                        }}
+                                        className="px-2.5 py-1 rounded-lg bg-rose-950/70 hover:bg-rose-900 border border-rose-600/50 text-rose-300 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                                        title="Anular o devolver venta y reintegrar stock al inventario"
+                                      >
+                                        <RotateCcw className="w-3 h-3 text-rose-400" />
+                                        <span>Anular / Devolver</span>
+                                      </button>
+                                    )
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -4297,15 +4560,202 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
               >
                 Cerrar
               </button>
+              <div className="flex items-center gap-1.5">
+                <div className="flex items-center bg-slate-900 border border-slate-700 rounded-lg p-0.5 text-[10px] font-mono">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectThermalWidth("58mm")}
+                    className={`px-2 py-1 rounded transition-colors cursor-pointer ${
+                      thermalPaperWidth === "58mm"
+                        ? "bg-amber-500 text-slate-950 font-extrabold"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                    title="Formato Rollo Térmico 58mm"
+                  >
+                    58mm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectThermalWidth("80mm")}
+                    className={`px-2 py-1 rounded transition-colors cursor-pointer ${
+                      thermalPaperWidth === "80mm"
+                        ? "bg-amber-500 text-slate-950 font-extrabold"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                    title="Formato Rollo Térmico 80mm"
+                  >
+                    80mm
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ticketData: ThermalTicketData = {
+                      id: completedSaleTicket.id,
+                      fecha: completedSaleTicket.fecha,
+                      clienteNombre: completedSaleTicket.clienteNombre || "Cliente de Mostrador",
+                      metodoPago: completedSaleTicket.metodo,
+                      referencia: completedSaleTicket.ref,
+                      cajero: currentUser?.nombre_completo || "Mostrador",
+                      tasaBcv: bcvRate,
+                      items: completedSaleTicket.items.map((it) => ({
+                        nombre: it.producto.nombre,
+                        cantidad: it.cantidad,
+                        precioUnitarioUsd: it.precio_unitario,
+                        subtotalUsd: it.subtotal,
+                        alicuotaIva: it.alicuota_iva,
+                      })),
+                      subtotalProductosUsd: completedSaleTicket.subtotalProductosUsd,
+                      totalUsd: completedSaleTicket.totalUsd,
+                      totalVes: completedSaleTicket.totalVes,
+                      vueltoUsd: completedSaleTicket.vueltoUsd,
+                      vueltoVes: completedSaleTicket.vueltoVes,
+                      posMetadata: completedSaleTicket.posMetadata,
+                      esFiscal: false,
+                    };
+                    printThermalTicket(ticketData, thermalPaperWidth);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1 shadow cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Imprimir ({thermalPaperWidth})</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ========================================================= */}
+      {/* MODAL ANULAR / DEVOLVER VENTA RÁPIDA EN BODEGA (CON PIN)  */}
+      {/* ========================================================= */}
+      {saleToVoidInBodega && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fadeIn overflow-y-auto">
+          <div className="bg-[#12141a] border border-rose-500/50 rounded-2xl max-w-md w-full overflow-hidden shadow-2xl p-5 space-y-4 my-auto max-h-[92vh] flex flex-col">
+            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5 text-rose-400">
+                <div className="p-2 rounded-xl bg-rose-500/15 border border-rose-500/40 shrink-0">
+                  <RotateCcw className="w-5 h-5 text-rose-400" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-white">
+                    Anular / Devolver Venta
+                  </h3>
+                  <p className="text-[11px] text-slate-400 font-mono">
+                    Ticket N° {saleToVoidInBodega.numero_factura} • ${(saleToVoidInBodega.total_usd || 0).toFixed(2)} USD
+                  </p>
+                </div>
+              </div>
               <button
                 type="button"
-                onClick={() => window.print()}
-                className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold flex items-center gap-1 shadow cursor-pointer"
+                onClick={() => setSaleToVoidInBodega(null)}
+                className="text-slate-400 hover:text-white p-1"
               >
-                <Printer className="w-3.5 h-3.5" />
-                <span>Imprimir Ticket</span>
+                ✕
               </button>
             </div>
+
+            <form onSubmit={handleConfirmVoidSaleInBodega} className="space-y-3 text-xs overflow-y-auto">
+              <div className="bg-[#161822] border border-slate-800 rounded-xl p-3 space-y-1.5">
+                <div className="flex justify-between">
+                  <span className="text-slate-400">Cliente:</span>
+                  <strong className="text-white">{saleToVoidInBodega.cliente_nombre}</strong>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-slate-400">Método de Pago:</span>
+                  <strong className="text-white">{saleToVoidInBodega.metodo_pago}</strong>
+                </div>
+                <div className="border-t border-slate-800 pt-1.5 mt-1">
+                  <div className="text-[10px] font-bold text-[#248F78] uppercase mb-1">
+                    Artículos que regresan automáticamente al Stock:
+                  </div>
+                  <div className="max-h-24 overflow-y-auto space-y-0.5 font-mono text-[11px]">
+                    {(saleToVoidInBodega.items || []).map((it, idx) => (
+                      <div key={idx} className="flex justify-between">
+                        <span>• {it.nombre}</span>
+                        <span className="font-bold text-[#248F78]">+{it.cantidad}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-slate-300 font-semibold mb-1">
+                  Motivo de la Devolución / Anulación:
+                </label>
+                <div className="grid grid-cols-2 gap-1.5 mb-2">
+                  {[
+                    "Devolución de mercancía en mostrador",
+                    "Error en método de pago",
+                    "Error al marcar cantidad",
+                    "Cambio de producto por el cliente",
+                  ].map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => setVoidReasonBodega(m)}
+                      className={`p-1.5 rounded-lg border text-[10px] text-left font-medium transition-colors cursor-pointer ${
+                        voidReasonBodega === m
+                          ? "bg-rose-950/80 border-rose-500 text-rose-200"
+                          : "bg-[#161822] border-slate-800 text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={voidReasonBodega}
+                  onChange={(e) => setVoidReasonBodega(e.target.value)}
+                  className="w-full bg-[#161822] border border-slate-700 rounded-xl px-3 py-2 text-white focus:outline-none focus:border-rose-500"
+                />
+              </div>
+
+              {!canAuthorizeVoidDirect && (
+                <div className="p-3 rounded-xl bg-amber-950/30 border border-amber-500/40 space-y-1.5">
+                  <label className="block text-amber-300 font-semibold flex items-center gap-1.5">
+                    <KeyRound className="w-3.5 h-3.5 text-amber-400" />
+                    <span>PIN de Administrador / Dueño:</span>
+                  </label>
+                  <input
+                    type="password"
+                    value={voidAdminPinBodega}
+                    onChange={(e) => {
+                      setVoidAdminPinBodega(e.target.value);
+                      setVoidErrorBodega("");
+                    }}
+                    placeholder="Ingresa el PIN de Administrador..."
+                    className="w-full bg-[#0e1017] border border-amber-500/50 rounded-xl px-3 py-2 text-white font-mono text-center tracking-widest focus:outline-none"
+                  />
+                </div>
+              )}
+
+              {voidErrorBodega && (
+                <div className="p-2 rounded-xl bg-rose-950/60 border border-rose-500/50 text-rose-300 text-[11px]">
+                  {voidErrorBodega}
+                </div>
+              )}
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setSaleToVoidInBodega(null)}
+                  className="px-4 py-2 rounded-xl bg-slate-800 text-slate-300 text-xs font-semibold cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center gap-1.5 shadow cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Confirmar Devolución y Reintegrar Stock</span>
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}
@@ -5037,43 +5487,49 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
       {/* ========================================================= */}
       {/* MODAL SMARTPOS WIZARPOS / PAX / MEGASOFT / BANCAMIGA */}
       {/* ========================================================= */}
-      <WizarPosModal
-        isOpen={showWizarPosModal}
-        totalVes={isAvanceSmartPosPending ? avanceCalc.totalPuntoVes : effectiveTotalVes}
-        totalUsd={isAvanceSmartPosPending ? avanceCalc.totalPuntoUsd : effectiveTotalUsd}
-        facturaNumero={
-          isAvanceSmartPosPending
-            ? `AVA-${Math.floor(1000 + Math.random() * 9000)}`
-            : `BOD-${Math.floor(1000 + Math.random() * 9000)}`
-        }
-        clienteNombre={
-          isAvanceSmartPosPending
-            ? avanceClienteNombre.trim() || "Cliente de Mostrador (Avance)"
-            : "Cliente de Mostrador"
-        }
-        clienteRif="V-00000000-0"
-        onSuccess={handleSmartPosSuccess}
-        onCancel={() => {
-          setShowWizarPosModal(false);
-          setIsAvanceSmartPosPending(false);
-        }}
-      />
+      <Suspense fallback={null}>
+        {showWizarPosModal && (
+          <WizarPosModal
+            isOpen={showWizarPosModal}
+            totalVes={isAvanceSmartPosPending ? avanceCalc.totalPuntoVes : effectiveTotalVes}
+            totalUsd={isAvanceSmartPosPending ? avanceCalc.totalPuntoUsd : effectiveTotalUsd}
+            facturaNumero={
+              isAvanceSmartPosPending
+                ? `AVA-${Math.floor(1000 + Math.random() * 9000)}`
+                : `BOD-${Math.floor(1000 + Math.random() * 9000)}`
+            }
+            clienteNombre={
+              isAvanceSmartPosPending
+                ? avanceClienteNombre.trim() || "Cliente de Mostrador (Avance)"
+                : "Cliente de Mostrador"
+            }
+            clienteRif="V-00000000-0"
+            onSuccess={handleSmartPosSuccess}
+            onCancel={() => {
+              setShowWizarPosModal(false);
+              setIsAvanceSmartPosPending(false);
+            }}
+          />
+        )}
 
-      {/* MODAL CONFIGURACIÓN SMARTPOS */}
-      <WizarPosConfigModal
-        isOpen={showWizarPosConfigModal}
-        onClose={() => {
-          setShowWizarPosConfigModal(false);
-          try {
-            const saved = localStorage.getItem("wizarpos_config");
-            if (saved) setWizarPosIp(JSON.parse(saved).ip);
-          } catch {}
-        }}
-        onSaved={(newCfg) => {
-          setWizarPosIp(newCfg.ip);
-          showToast(`✅ Configuración SmartPOS guardada (${newCfg.ip})`);
-        }}
-      />
+        {/* MODAL CONFIGURACIÓN SMARTPOS */}
+        {showWizarPosConfigModal && (
+          <WizarPosConfigModal
+            isOpen={showWizarPosConfigModal}
+            onClose={() => {
+              setShowWizarPosConfigModal(false);
+              try {
+                const saved = localStorage.getItem("wizarpos_config");
+                if (saved) setWizarPosIp(JSON.parse(saved).ip);
+              } catch {}
+            }}
+            onSaved={(newCfg) => {
+              setWizarPosIp(newCfg.ip);
+              showToast(`✅ Configuración SmartPOS guardada (${newCfg.ip})`);
+            }}
+          />
+        )}
+      </Suspense>
 
       {/* ========================================================= */}
       {/* MODAL DETALLE / COMPROBANTE DE CIERRE DE CAJA */}

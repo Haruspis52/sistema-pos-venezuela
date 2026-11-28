@@ -216,8 +216,12 @@ export const EditionSelectorModal: React.FC<EditionSelectorModalProps> = ({
           )}
 
           <div className="flex items-center gap-3">
-            <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-amber-500 via-blue-600 to-indigo-600 flex items-center justify-center text-2xl shadow-lg shadow-blue-900/30">
-              🇻🇪
+            <div className="w-12 h-12 rounded-2xl overflow-hidden border border-white/75 bg-white/70 p-0.5 shadow-lg shadow-slate-900/15 shrink-0">
+              <img
+                src="/app_icon.jpg"
+                alt="Logo de FaradayPOS"
+                className="w-full h-full object-cover rounded-[13px]"
+              />
             </div>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
@@ -234,10 +238,10 @@ export const EditionSelectorModal: React.FC<EditionSelectorModalProps> = ({
                   }`}
                 >
                   {syncedEdition === "ambas"
-                    ? "Plan en Firebase: Ambas Ediciones Habilitadas"
+                    ? "Actualmente posee Ambas Ediciones Habilitadas"
                     : syncedEdition === "fiscal"
-                    ? "Plan en Firebase: Solo Edición Fiscal ($30/mes)"
-                    : "Plan en Firebase: Solo Edición Bodega ($15/mes)"}
+                    ? "Actualmente posee la Edición Fiscal ($30/mes)"
+                    : "Actualmente posee la Edición Bodega ($15/mes)"}
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">

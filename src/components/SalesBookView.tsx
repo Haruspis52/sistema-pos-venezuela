@@ -29,6 +29,13 @@ import {
 import { getStoredEmisorFiscal, verifyAdminPin } from "../mockDb";
 import { openInvoicesFolder, downloadTodayInvoicesZip, downloadInvoiceTicketTxt } from "../services/invoiceStorageService";
 import {
+  printThermalTicket,
+  ventaToThermalTicketData,
+  getStoredThermalPaperWidth,
+  saveThermalPaperWidth,
+  ThermalPaperWidth,
+} from "../utils/thermalPrinter";
+import {
   useResizableColumns,
   ColumnResizeHandle,
   ColumnConfiguratorToolbar,
@@ -65,6 +72,14 @@ export const SalesBookView: React.FC<SalesBookViewProps> = React.memo(({
   const [voidReason, setVoidReason] = useState<string>("Devolución de mercancía por el cliente");
   const [voidAdminPin, setVoidAdminPin] = useState<string>("");
   const [voidError, setVoidError] = useState<string>("");
+  const [thermalPaperWidth, setThermalPaperWidth] = useState<ThermalPaperWidth>(() =>
+    getStoredThermalPaperWidth()
+  );
+
+  const handleSelectThermalWidth = (w: ThermalPaperWidth) => {
+    setThermalPaperWidth(w);
+    saveThermalPaperWidth(w);
+  };
 
   const isAdmin = currentUser ? currentUser.rol === "ADMIN" : false;
   const canAuthorizeDirect = currentUser
@@ -939,13 +954,43 @@ export const SalesBookView: React.FC<SalesBookViewProps> = React.memo(({
                   <span>Carpeta Local</span>
                 </button>
 
+                <div className="flex items-center bg-slate-900 border border-slate-700 rounded-lg p-0.5 text-[10px] font-mono">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectThermalWidth("58mm")}
+                    className={`px-2 py-1 rounded transition-colors cursor-pointer ${
+                      thermalPaperWidth === "58mm"
+                        ? "bg-amber-500 text-slate-950 font-extrabold"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                    title="Formato Rollo Térmico 58mm"
+                  >
+                    58mm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSelectThermalWidth("80mm")}
+                    className={`px-2 py-1 rounded transition-colors cursor-pointer ${
+                      thermalPaperWidth === "80mm"
+                        ? "bg-amber-500 text-slate-950 font-extrabold"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                    title="Formato Rollo Térmico 80mm"
+                  >
+                    80mm
+                  </button>
+                </div>
+
                 <button
                   type="button"
-                  onClick={() => window.print()}
+                  onClick={() => {
+                    const ticketData = ventaToThermalTicketData(selectedSale, bcvRate);
+                    printThermalTicket(ticketData, thermalPaperWidth);
+                  }}
                   className="px-4 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center gap-1.5 shadow cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  <span>Imprimir Comprobante</span>
+                  <span>Imprimir Ticket ({thermalPaperWidth})</span>
                 </button>
               </div>
             </div>

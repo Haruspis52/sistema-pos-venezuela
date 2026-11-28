@@ -252,20 +252,21 @@ export const GeminiInvoiceView: React.FC<GeminiInvoiceViewProps> = ({
 
             {/* Extract Action Button */}
             <button
+              type="button"
               onClick={handleRunExtraction}
               disabled={isProcessing}
               id="btn-scan-invoice-gemini"
-              className="w-full py-3 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 disabled:from-slate-800 disabled:to-slate-800 text-white text-xs font-bold rounded-xl shadow-lg shadow-blue-900/30 flex items-center justify-center gap-2 transition-all active:scale-98"
+              className="w-full py-3 bg-gradient-to-r from-[#7B61C9] to-[#5B43AB] hover:from-[#6A50B8] hover:to-[#4C3696] disabled:opacity-55 disabled:cursor-not-allowed text-white faraday-keep-white text-xs font-bold rounded-xl shadow-lg shadow-[#7B61C9]/30 flex items-center justify-center gap-2 transition-all active:scale-[0.98] cursor-pointer"
             >
               {isProcessing ? (
                 <>
-                  <Loader2 className="w-4 h-4 animate-spin text-blue-300" />
-                  <span>Analizando factura con Gemini 3.8 Flash...</span>
+                  <Loader2 className="w-4 h-4 animate-spin text-white faraday-keep-white" />
+                  <span className="faraday-keep-white">Analizando factura con Gemini 3.8 Flash...</span>
                 </>
               ) : (
                 <>
-                  <Sparkles className="w-4 h-4 text-blue-200" />
-                  <span>Escanear y Extraer con Gemini AI</span>
+                  <Sparkles className="w-4 h-4 text-[#FDE68A]" />
+                  <span className="faraday-keep-white">Escanear y Extraer con Gemini AI</span>
                 </>
               )}
             </button>
