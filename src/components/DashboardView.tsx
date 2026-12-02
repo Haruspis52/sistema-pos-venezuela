@@ -281,7 +281,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   return (
     <div className="space-y-3" id="dashboard-view-root">
       {/* Header & Controls Bar */}
-      <div className="faraday-glass-panel rounded-2xl px-3.5 py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-2.5 shadow-sm">
+      <div className="relative z-30 faraday-glass-panel rounded-2xl px-3.5 py-2.5 flex flex-col md:flex-row md:items-center justify-between gap-2.5 shadow-sm">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="p-2 rounded-xl bg-[#7B61C9]/15 text-[#7B61C9] border border-[#7B61C9]/25 shrink-0">
             <TrendingUp className="w-4 h-4" />

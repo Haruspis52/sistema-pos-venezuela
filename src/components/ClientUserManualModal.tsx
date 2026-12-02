@@ -14,7 +14,6 @@ import {
   FileText,
   CreditCard,
   Barcode,
-  Terminal,
   Download,
   HelpCircle,
 } from "lucide-react";
@@ -32,7 +31,7 @@ export const ClientUserManualModal: React.FC<ClientUserManualModalProps> = ({
   bcvRate,
 }) => {
   const [activeTopic, setActiveTopic] = useState<
-    "caja" | "divisas" | "smartpos" | "inventario" | "cierre" | "backup" | "windows"
+    "caja" | "divisas" | "smartpos" | "inventario" | "cierre" | "backup"
   >("caja");
 
   const negocio = getStoredNegocioConfig();
@@ -155,18 +154,6 @@ export const ClientUserManualModal: React.FC<ClientUserManualModalProps> = ({
           >
             <HardDrive className="w-3.5 h-3.5" />
             <span>6. Respaldo en Pendrive</span>
-          </button>
-
-          <button
-            onClick={() => setActiveTopic("windows")}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all shrink-0 ${
-              activeTopic === "windows"
-                ? "bg-blue-600 text-white shadow"
-                : "text-slate-400 hover:text-white hover:bg-slate-800"
-            }`}
-          >
-            <Terminal className="w-3.5 h-3.5" />
-            <span>7. Despliegue Node.js</span>
           </button>
         </div>
 
@@ -398,56 +385,6 @@ export const ClientUserManualModal: React.FC<ClientUserManualModalProps> = ({
                   <li>Presiona <strong>«Exportar Copia Completa (.JSON)»</strong>.</li>
                   <li>Guarda el archivo en tu pendrive. Si la computadora sufre alguna falla, podrás restaurar todos tus productos, precios, fiados y ventas en cualquier otra máquina con 1 solo clic.</li>
                 </ol>
-              </div>
-            </div>
-          )}
-
-          {/* TOPIC 7: INSTALACION Y DESPLIEGUE CON NODE.JS */}
-          {activeTopic === "windows" && (
-            <div className="space-y-4">
-              <div className="flex items-center gap-2 text-white font-bold text-sm border-b border-slate-700 pb-2">
-                <Terminal className="w-4 h-4 text-blue-400" />
-                <span>Instalación y Despliegue con Node.js (Servidor Local en Puerto 3000)</span>
-              </div>
-
-              <p>
-                El sistema funciona sobre el motor <strong>Node.js</strong> con un backend rápido en Express y frontend en React, permitiendo funcionar de forma local, rápida y sin depender de internet:
-              </p>
-
-              <div className="bg-[#181b24] p-4 rounded-xl border border-slate-800 space-y-3">
-                <div className="font-bold text-white">Pasos para instalar y poner en marcha con Node.js:</div>
-                <ol className="list-decimal pl-5 space-y-2.5 text-slate-300">
-                  <li>
-                    <strong>Tener Node.js instalado:</strong> Descargue e instale la versión LTS de Node.js (v18, v20 o v22) desde <span className="font-mono text-cyan-300">https://nodejs.org</span> en Windows, Linux o Mac.
-                  </li>
-                  <li>
-                    <strong>Descargar el Paquete:</strong> En la barra superior haga clic en <strong>«Paquete Node.js (.ZIP)»</strong> y descomprima los archivos en la computadora del negocio (ej. <span className="font-mono text-amber-300">C:\SistemaPOS</span>).
-                  </li>
-                  <li>
-                    <strong>Instalación de Dependencias:</strong>
-                    <ul className="list-disc pl-5 mt-1 text-slate-400 space-y-1">
-                      <li>En Windows: Haga doble clic sobre <span className="font-mono font-bold text-emerald-400">INSTALAR_DEPENDENCIAS_NODE.bat</span>.</li>
-                      <li>O desde la consola: <span className="font-mono text-white bg-slate-900 px-2 py-0.5 rounded">npm install && npm run build</span>.</li>
-                    </ul>
-                  </li>
-                  <li>
-                    <strong>Iniciar el Sistema en Caja:</strong>
-                    <ul className="list-disc pl-5 mt-1 text-slate-400 space-y-1">
-                      <li>Haga doble clic en <span className="font-mono font-bold text-blue-400">INICIAR_SISTEMA_NODE.bat</span>.</li>
-                      <li>O ejecute en consola: <span className="font-mono text-white bg-slate-900 px-2 py-0.5 rounded">npm start</span> (o <span className="font-mono text-white bg-slate-900 px-2 py-0.5 rounded">npm run dev</span>).</li>
-                    </ul>
-                  </li>
-                  <li>
-                    <strong>Acceso en el Navegador:</strong> El sistema se abre automáticamente en <span className="font-mono text-emerald-400 font-bold">http://localhost:3000</span>.
-                  </li>
-                </ol>
-              </div>
-
-              <div className="bg-blue-950/30 border border-blue-500/40 p-3.5 rounded-xl flex items-start gap-3">
-                <CheckCircle2 className="w-5 h-5 text-blue-400 shrink-0 mt-0.5" />
-                <div className="text-xs text-slate-200">
-                  <strong>Acceso en Red Local (Multi-caja):</strong> Otras computadoras, teléfonos o tablets conectadas a la misma red Wi-Fi o red cableada del comercio pueden conectarse simultáneamente entrando a <span className="font-mono text-amber-300">http://[IP-DEL-SERVIDOR]:3000</span> para facturar o consultar precios en mostrador.
-                </div>
               </div>
             </div>
           )}

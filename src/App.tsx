@@ -35,6 +35,7 @@ import {
   MetodoPagoFiscal,
   PosOperationalMode,
   PagoMixtoItem,
+  GlobalBillingConfig,
 } from "./types";
 import {
   getStoredProducts,
@@ -81,10 +82,13 @@ import {
   saveFiados,
   roundCurrency,
   restoreFromDiskSnapshotIfNeeded,
+  getStoredGlobalBillingConfig,
+  getEffectiveMonthlyFeeUsd,
 } from "./mockDb";
 import { testFirestoreConnection } from "./firebase";
 import {
   fetchRemoteLicenseFromFirestore,
+  fetchGlobalBillingConfigFromFirestore,
   saveLicenseToFirestore,
 } from "./services/licenseService";
 import { APP_VERSION } from "./version";
@@ -129,9 +133,6 @@ const ClientConfigModal = React.lazy(() =>
 );
 const ClientUserManualModal = React.lazy(() =>
   import("./components/ClientUserManualModal").then((m) => ({ default: m.ClientUserManualModal }))
-);
-const NodeJsSetupModal = React.lazy(() =>
-  import("./components/NodeJsSetupModal").then((m) => ({ default: m.NodeJsSetupModal }))
 );
 const SubscriptionInfoModal = React.lazy(() =>
   import("./components/SubscriptionInfoModal").then((m) => ({ default: m.SubscriptionInfoModal }))
@@ -345,7 +346,9 @@ export function App() {
 
   // Subscription & Client License State
   const [clientLicense, setClientLicense] = useState<RemoteClientLicense>(getRemoteLicense());
-  const [showNodeJsModal, setShowNodeJsModal] = useState<boolean>(false);
+  const [globalBillingConfig, setGlobalBillingConfig] = useState<GlobalBillingConfig>(() =>
+    getStoredGlobalBillingConfig()
+  );
 
   // Security, Users & RBAC State
   const [currentUser, setCurrentUser] = useState<SystemUser>(() => getStoredCurrentUser());
@@ -426,7 +429,6 @@ export function App() {
         setShowSubscriptionModal(false);
         setShowEditionModal(false);
         setShowPosModeModal(false);
-        setShowNodeJsModal(false);
       }
 
       // F1 / Ctrl+F / Alt+F: Focus search product in catalog, mostrador, or billing
@@ -624,7 +626,15 @@ export function App() {
   const handleRetryVerification = async (): Promise<{ success: boolean; message: string }> => {
     // 1. Prioridad: Consulta instantánea a Firebase Firestore (< 50ms)
     try {
-      const fsResult = await fetchRemoteLicenseFromFirestore(clientLicense.cliente_id);
+      const [globalCfgRes, fsResult] = await Promise.all([
+        fetchGlobalBillingConfigFromFirestore(),
+        fetchRemoteLicenseFromFirestore(clientLicense.cliente_id),
+      ]);
+      const latestGlobalCfg = globalCfgRes.config;
+      if (globalCfgRes.found) {
+        setGlobalBillingConfig(latestGlobalCfg);
+      }
+
       if (fsResult.success && fsResult.found && fsResult.license) {
         const fsLic = fsResult.license;
         const isActivo = fsLic.estado_remoto === "ACTIVO";
@@ -636,16 +646,29 @@ export function App() {
         const updated: RemoteClientLicense = {
           ...clientLicense,
           ...fsLic,
+          cuota_mensual_usd: getEffectiveMonthlyFeeUsd(fsLic, latestGlobalCfg),
           ultimo_contacto_servidor: new Date().toISOString(),
         };
 
         handleUpdateLicenseState(updated);
 
         if (isActivo && !isExpired) {
+          if (fsResult.autoRenewed) {
+            showToast(`¡Renovación aplicada automáticamente! Licencia activa hasta ${newExpDate}.`);
+            return {
+              success: true,
+              message: `¡Renovación procesada en Firebase! Nuevo vencimiento: ${newExpDate} (Estado: ACTIVO). Desbloqueando...`,
+            };
+          }
           showToast(`¡Licencia verificada en Firebase Firestore! Sistema activo para ${updated.nombre_negocio}.`);
           return {
             success: true,
             message: `¡Estado ACTIVO confirmado en Firebase Firestore! Vence: ${newExpDate}. Desbloqueando...`,
+          };
+        } else if (fsResult.autoSuspended) {
+          return {
+            success: false,
+            message: `La suscripción venció el ${newExpDate} y pasó automáticamente a SUSPENDIDO en Firebase. Reporte su pago para renovar.`,
           };
         } else if (fsLic.estado_remoto === "SUSPENDIDO") {
           return {
@@ -655,7 +678,7 @@ export function App() {
         } else if (isExpired) {
           return {
             success: false,
-            message: `La fecha en Firebase (${newExpDate}) ya venció. Por favor extienda el mes en Firebase.`,
+            message: `La fecha en Firebase (${newExpDate}) ya venció. Cambie el estado a RENOVAR en Firebase tras confirmar el pago.`,
           };
         }
       }
@@ -725,7 +748,7 @@ export function App() {
 
     return {
       success: false,
-      message: "Aún no se detecta la activación en Google Sheets. Asegúrese de guardar los cambios en la hoja.",
+      message: "Aún no se detecta la renovación en Firebase. Asegúrese de cambiar estado_remoto a RENOVAR o ACTIVO en la consola.",
     };
   };
 
@@ -773,10 +796,17 @@ export function App() {
     // Obtener cotización oficial en vivo de inmediato
     fetchLiveBcvRate(false);
 
-    // Sincronización automática de licencia con Firebase Firestore (y respaldo Google Sheets) al iniciar
+    // Sincronización automática de configuración global y licencia con Firebase Firestore al iniciar
     const silentSyncLicense = async () => {
       try {
         const storedLic = getRemoteLicense();
+
+        // 0. Descargar tarifas y datos de cobro universales desde Firebase (config/global)
+        const globalCfgRes = await fetchGlobalBillingConfigFromFirestore();
+        const latestGlobalCfg = globalCfgRes.config;
+        if (globalCfgRes.found) {
+          setGlobalBillingConfig(latestGlobalCfg);
+        }
 
         // 1. Prioridad absoluta: Consultar Firebase Firestore en tiempo real
         if (storedLic.cliente_id) {
@@ -788,10 +818,20 @@ export function App() {
               ...storedLic,
               ...fsLic,
               edicion_contratada: contracted,
+              cuota_mensual_usd: getEffectiveMonthlyFeeUsd(
+                {
+                  edicion_contratada: contracted,
+                  cuota_personalizada_usd: fsLic.cuota_personalizada_usd,
+                },
+                latestGlobalCfg
+              ),
               ultimo_contacto_servidor: new Date().toISOString(),
             };
             setClientLicense(updated);
             saveRemoteLicense(updated);
+            if (fsRes.autoRenewed) {
+              showToast(`¡Suscripción renovada automáticamente! Vigente hasta ${updated.fecha_vencimiento_actual}.`);
+            }
             if (contracted === "bodega") {
               revokeFiscalEdition();
               setAppEdition("bodega");
@@ -1788,7 +1828,6 @@ export function App() {
           setIsFirstRunModal(false);
           setShowEditionModal(true);
         }}
-        onOpenNodeJsGuide={() => setShowNodeJsModal(true)}
         posMode={posMode}
         onOpenPosModeSelector={() => {
           setIsFirstRunPosMode(false);
@@ -1819,6 +1858,7 @@ export function App() {
           license={clientLicense}
           checkResult={licenseCheck}
           bcvRate={bcvRate}
+          billingConfig={globalBillingConfig}
           onOpenSubscriptionModal={() => setShowSubscriptionModal(true)}
         />
 
@@ -2176,6 +2216,7 @@ export function App() {
             isFirstRun={isFirstRunModal}
             clientLicense={clientLicense}
             onUpdateLicense={handleUpdateLicenseState}
+            billingConfig={globalBillingConfig}
           />
         )}
 
@@ -2186,14 +2227,6 @@ export function App() {
             currentMode={posMode}
             onSelectMode={handleSelectPosMode}
             isFirstRun={isFirstRunPosMode}
-          />
-        )}
-
-        {showNodeJsModal && (
-          <NodeJsSetupModal
-            isOpen={showNodeJsModal}
-            onClose={() => setShowNodeJsModal(false)}
-            showToast={showToast}
           />
         )}
 
@@ -2266,6 +2299,8 @@ export function App() {
             showToast={showToast}
             currentEdition={appEdition}
             bcvRate={bcvRate}
+            billingConfig={globalBillingConfig}
+            onUpdateBillingConfig={setGlobalBillingConfig}
           />
         )}
 
@@ -2322,6 +2357,7 @@ export function App() {
             license={clientLicense}
             checkResult={licenseCheck}
             bcvRate={bcvRate}
+            billingConfig={globalBillingConfig}
             onSimulatePayment={handleSimulatePaymentRenewal}
             onRetryVerification={handleRetryVerification}
           />

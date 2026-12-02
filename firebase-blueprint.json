@@ -2,23 +2,27 @@
   "entities": {
     "License": {
       "title": "License",
-      "description": "Subscription license and cut-off status for client POS instances",
+      "description": "Subscription license and automated 3-state cut-off lifecycle for client POS instances",
       "type": "object",
       "properties": {
         "cliente_id": {
           "type": "string",
+          "maxLength": 64,
           "description": "Unique client license identifier, e.g. BDG-2026-9482"
         },
         "nombre_negocio": {
           "type": "string",
+          "maxLength": 160,
           "description": "Commercial trade name of the client store"
         },
         "rif_cedula": {
           "type": "string",
+          "maxLength": 40,
           "description": "Tax ID or RIF of the store"
         },
         "telefono_contacto": {
           "type": "string",
+          "maxLength": 40,
           "description": "Contact phone number for payment notifications"
         },
         "edicion_contratada": {
@@ -36,27 +40,42 @@
         },
         "fecha_instalacion": {
           "type": "string",
+          "pattern": "^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
           "description": "Date of initial setup, YYYY-MM-DD"
         },
         "fecha_vencimiento_actual": {
           "type": "string",
+          "pattern": "^20[2-9][0-9]-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$",
           "description": "Current subscription expiration date, YYYY-MM-DD"
         },
         "estado_remoto": {
           "type": "string",
-          "enum": ["ACTIVO", "SUSPENDIDO"],
-          "description": "Remote subscription status: ACTIVO or SUSPENDIDO"
+          "enum": ["ACTIVO", "RENOVAR", "SUSPENDIDO"],
+          "description": "Remote subscription status: ACTIVO (valid), RENOVAR (one-time +1 month renewal trigger), or SUSPENDIDO (locked)"
         },
         "ultimo_contacto": {
           "type": "string",
-          "description": "Timestamp of last ping from client POS"
+          "maxLength": 64,
+          "description": "ISO timestamp of last ping from client POS"
         },
         "version_instalada": {
           "type": "string",
-          "description": "Installed application version on client POS, e.g. 2.7.0"
+          "maxLength": 32,
+          "description": "Installed application version on client POS, e.g. 3.2.1"
+        },
+        "motivo_bloqueo": {
+          "type": "string",
+          "maxLength": 300,
+          "description": "Reason shown on client lock screen when suspended or expired"
+        },
+        "observaciones": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "General sync or administrative observations"
         },
         "notas": {
           "type": "string",
+          "maxLength": 500,
           "description": "Internal notes regarding payment or reseller"
         }
       },
@@ -67,12 +86,78 @@
         "fecha_vencimiento_actual",
         "estado_remoto"
       ]
+    },
+    "GlobalBillingConfig": {
+      "title": "GlobalBillingConfig",
+      "description": "Universal pricing and payment/support contact settings synced read-only to all client POS terminals",
+      "type": "object",
+      "properties": {
+        "precio_bodega_usd": {
+          "type": "number",
+          "description": "Global monthly fee in USD for Bodega edition"
+        },
+        "precio_fiscal_usd": {
+          "type": "number",
+          "description": "Global monthly fee in USD for Fiscal SENIAT edition"
+        },
+        "precio_ambas_usd": {
+          "type": "number",
+          "description": "Global monthly fee in USD for combined Bodega + Fiscal edition"
+        },
+        "monto_instalacion_usd": {
+          "type": "number",
+          "description": "Default one-time installation fee in USD"
+        },
+        "banco": {
+          "type": "string",
+          "maxLength": 100,
+          "description": "Bank name and code for Pago Móvil, e.g. Banesco (0134)"
+        },
+        "codigo_banco": {
+          "type": "string",
+          "maxLength": 16,
+          "description": "4-digit bank code for quick copy, e.g. 0134"
+        },
+        "telefono_pago_movil": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Phone number for Pago Móvil payments"
+        },
+        "cedula_pago_movil": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "Tax ID / Cédula for Pago Móvil, e.g. V-30988249"
+        },
+        "whatsapp_soporte": {
+          "type": "string",
+          "maxLength": 40,
+          "description": "WhatsApp number for payment reports and support, e.g. +58 412-9264885"
+        },
+        "titular": {
+          "type": "string",
+          "maxLength": 120,
+          "description": "Optional account holder label"
+        }
+      },
+      "required": [
+        "precio_bodega_usd",
+        "precio_fiscal_usd",
+        "precio_ambas_usd",
+        "banco",
+        "telefono_pago_movil",
+        "cedula_pago_movil",
+        "whatsapp_soporte"
+      ]
     }
   },
   "firestore": {
     "/licenses/{licenseId}": {
       "schema": "License",
-      "description": "Stores remote licenses and subscription cut-off dates for POS clients"
+      "description": "Stores remote licenses and automated RENOVAR / SUSPENDIDO subscription lifecycle state for POS clients"
+    },
+    "/config/{docId}": {
+      "schema": "GlobalBillingConfig",
+      "description": "Stores universal pricing and billing details in /config/global (read-only for clients, admin-only writes)"
     }
   }
 }

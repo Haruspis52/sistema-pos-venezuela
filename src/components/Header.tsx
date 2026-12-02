@@ -19,7 +19,6 @@ import {
   Building2,
   BookOpen,
   Wand2,
-  Server,
   Menu,
   X,
   ChevronDown,
@@ -52,7 +51,6 @@ interface HeaderProps {
   onResetDatabase: () => void;
   currentEdition?: "bodega" | "fiscal";
   onOpenEditionSelector?: () => void;
-  onOpenNodeJsGuide?: () => void;
   posMode?: PosOperationalMode;
   onOpenPosModeSelector?: () => void;
   currentUser?: SystemUser;
@@ -87,7 +85,6 @@ export const Header: React.FC<HeaderProps> = ({
   onResetDatabase,
   currentEdition = "bodega",
   onOpenEditionSelector,
-  onOpenNodeJsGuide,
   posMode = "inventory_only",
   onOpenPosModeSelector,
   currentUser,
@@ -491,7 +488,7 @@ export const Header: React.FC<HeaderProps> = ({
 
             {/* Dropdown Panel */}
             {isToolsOpen && (
-              <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-4.5rem)] overflow-y-auto rounded-xl faraday-glass-panel border border-white/75 shadow-2xl py-2 z-50 animate-in fade-in slide-in-from-top-2 duration-150">
+              <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-1.5rem)] max-h-[calc(100vh-4.5rem)] overflow-y-auto rounded-xl faraday-glass-menu shadow-2xl py-2 z-50 animate-in fade-in slide-in-from-top-2 duration-150">
                 {/* Categoría: Gestión del Negocio */}
                 {!isCashier && (
                   <>
@@ -565,28 +562,8 @@ export const Header: React.FC<HeaderProps> = ({
 
                 {/* Categoría: Infraestructura & Servidor */}
                 <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                  {isCashier ? "Copias de Seguridad" : "Servidor & Datos"}
+                  {isCashier ? "Copias de Seguridad" : "Respaldos & Datos"}
                 </div>
-
-                {!isCashier && onOpenNodeJsGuide && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsToolsOpen(false);
-                      onOpenNodeJsGuide();
-                    }}
-                    className="w-full flex items-center justify-between px-3 py-2 text-xs text-slate-300 hover:bg-slate-800/70 hover:text-white transition-colors cursor-pointer text-left"
-                  >
-                    <div className="flex items-center gap-2">
-                      <Server className="w-4 h-4 text-emerald-400" />
-                      <div>
-                        <div className="font-medium">Servidor Node.js</div>
-                        <div className="text-[10px] text-slate-500">Guía de instalación y red local WiFi</div>
-                      </div>
-                    </div>
-                    <ChevronRight className="w-3.5 h-3.5 text-slate-600" />
-                  </button>
-                )}
 
                 {onOpenBackupModal && (
                   <button
@@ -957,20 +934,6 @@ export const Header: React.FC<HeaderProps> = ({
                   >
                     <Keyboard className="w-4 h-4 text-amber-400" />
                     <span>F7 Atajos de Teclado</span>
-                  </button>
-                )}
-
-                {!isCashier && onOpenNodeJsGuide && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setIsMobileMenuOpen(false);
-                      onOpenNodeJsGuide();
-                    }}
-                    className="w-full flex items-center gap-3 p-2.5 rounded-lg text-xs text-slate-300 hover:bg-slate-800/80 cursor-pointer"
-                  >
-                    <Server className="w-4 h-4 text-emerald-400" />
-                    <span>Servidor Node.js (Red Local)</span>
                   </button>
                 )}
 

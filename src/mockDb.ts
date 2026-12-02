@@ -8,6 +8,7 @@ import {
   CierreCajaRecord,
   RemoteClientLicense,
   LicenseCheckResult,
+  GlobalBillingConfig,
   PosOperationalMode,
   SystemUser,
   UserRole,
@@ -186,6 +187,154 @@ export const PAGO_MOVIL_COBRO = {
   banco: "Banesco (0134)",
   titular: "Administrador del Sistema",
 };
+
+export const STORAGE_KEY_GLOBAL_BILLING_CONFIG = "pos_global_billing_config_v1";
+
+export const DEFAULT_GLOBAL_BILLING_CONFIG: GlobalBillingConfig = {
+  precio_bodega_usd: 15,
+  precio_fiscal_usd: 25,
+  precio_ambas_usd: 35,
+  monto_instalacion_usd: 50,
+  banco: PAGO_MOVIL_COBRO.banco,
+  codigo_banco: "0134",
+  telefono_pago_movil: PAGO_MOVIL_COBRO.telefono,
+  cedula_pago_movil: PAGO_MOVIL_COBRO.cedula,
+  cedula_pago_movil_num: PAGO_MOVIL_COBRO.cedulaNum,
+  whatsapp_soporte: SOPORTE_WHATSAPP,
+  whatsapp_digits: "584129264885",
+  titular: PAGO_MOVIL_COBRO.titular,
+};
+
+function extractWhatsappDigits(rawPhone: string): string {
+  const digits = rawPhone.replace(/[^0-9]/g, "");
+  if (!digits) return DEFAULT_GLOBAL_BILLING_CONFIG.whatsapp_digits;
+  if (digits.startsWith("0") && digits.length === 11) {
+    return `58${digits.slice(1)}`;
+  }
+  if (digits.length === 10 && digits.startsWith("4")) {
+    return `58${digits}`;
+  }
+  return digits;
+}
+
+function extractBankCode(banco: string, explicitCode?: string): string {
+  if (explicitCode && String(explicitCode).trim()) {
+    return String(explicitCode).trim();
+  }
+  const match = banco.match(/\b(\d{4})\b/);
+  return match ? match[1] : banco.trim();
+}
+
+export function normalizeGlobalBillingConfig(
+  raw?: Partial<Record<string, any>> | null
+): GlobalBillingConfig {
+  const d: Record<string, any> = {};
+  if (raw && typeof raw === "object") {
+    for (const [key, value] of Object.entries(raw)) {
+      d[key.trim().toLowerCase()] = value;
+    }
+  }
+
+  const parsePositive = (val: any, fallback: number): number => {
+    if (typeof val === "number") {
+      return Number.isFinite(val) && val > 0 ? val : fallback;
+    }
+    if (typeof val === "string") {
+      const cleaned = val.trim().replace(/[^0-9.,]/g, "").replace(",", ".");
+      const n = Number(cleaned);
+      return Number.isFinite(n) && n > 0 ? n : fallback;
+    }
+    return fallback;
+  };
+
+  const banco =
+    typeof d.banco === "string" && d.banco.trim()
+      ? d.banco.trim()
+      : DEFAULT_GLOBAL_BILLING_CONFIG.banco;
+
+  const telefonoPagoMovil =
+    typeof d.telefono_pago_movil === "string" && d.telefono_pago_movil.trim()
+      ? d.telefono_pago_movil.trim()
+      : typeof d.telefono === "string" && d.telefono.trim()
+      ? d.telefono.trim()
+      : DEFAULT_GLOBAL_BILLING_CONFIG.telefono_pago_movil;
+
+  const cedulaRaw =
+    typeof d.cedula_pago_movil === "string" && d.cedula_pago_movil.trim()
+      ? d.cedula_pago_movil.trim()
+      : typeof d.cedula === "string" && d.cedula.trim()
+      ? d.cedula.trim()
+      : DEFAULT_GLOBAL_BILLING_CONFIG.cedula_pago_movil;
+
+  const cedulaNum =
+    typeof d.cedula_pago_movil_num === "string" && d.cedula_pago_movil_num.trim()
+      ? d.cedula_pago_movil_num.replace(/[^0-9]/g, "")
+      : cedulaRaw.replace(/[^0-9]/g, "") || DEFAULT_GLOBAL_BILLING_CONFIG.cedula_pago_movil_num;
+
+  const whatsappSoporte =
+    typeof d.whatsapp_soporte === "string" && d.whatsapp_soporte.trim()
+      ? d.whatsapp_soporte.trim()
+      : typeof d.whatsapp === "string" && d.whatsapp.trim()
+      ? d.whatsapp.trim()
+      : DEFAULT_GLOBAL_BILLING_CONFIG.whatsapp_soporte;
+
+  const titular =
+    typeof d.titular === "string" && d.titular.trim()
+      ? d.titular.trim()
+      : DEFAULT_GLOBAL_BILLING_CONFIG.titular;
+
+  return {
+    precio_bodega_usd: parsePositive(
+      d.precio_bodega_usd ?? d.precio_bodega,
+      DEFAULT_GLOBAL_BILLING_CONFIG.precio_bodega_usd
+    ),
+    precio_fiscal_usd: parsePositive(
+      d.precio_fiscal_usd ?? d.precio_fiscal,
+      DEFAULT_GLOBAL_BILLING_CONFIG.precio_fiscal_usd
+    ),
+    precio_ambas_usd: parsePositive(
+      d.precio_ambas_usd ?? d.precio_ambas,
+      DEFAULT_GLOBAL_BILLING_CONFIG.precio_ambas_usd
+    ),
+    monto_instalacion_usd: parsePositive(
+      d.monto_instalacion_usd ?? d.monto_instalacion,
+      DEFAULT_GLOBAL_BILLING_CONFIG.monto_instalacion_usd
+    ),
+    banco,
+    codigo_banco: extractBankCode(banco, d.codigo_banco),
+    telefono_pago_movil: telefonoPagoMovil,
+    cedula_pago_movil: cedulaRaw,
+    cedula_pago_movil_num: cedulaNum,
+    whatsapp_soporte: whatsappSoporte,
+    whatsapp_digits: extractWhatsappDigits(whatsappSoporte),
+    titular,
+    actualizado_en:
+      typeof d.actualizado_en === "string" ? d.actualizado_en : undefined,
+  };
+}
+
+export function getStoredGlobalBillingConfig(): GlobalBillingConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_GLOBAL_BILLING_CONFIG);
+    if (raw) {
+      return normalizeGlobalBillingConfig(JSON.parse(raw));
+    }
+  } catch {
+    // Fallback a valores por defecto
+  }
+  return { ...DEFAULT_GLOBAL_BILLING_CONFIG };
+}
+
+export function saveGlobalBillingConfig(config: GlobalBillingConfig): void {
+  try {
+    localStorage.setItem(
+      STORAGE_KEY_GLOBAL_BILLING_CONFIG,
+      JSON.stringify(normalizeGlobalBillingConfig(config))
+    );
+  } catch (e) {
+    console.error("Error guardando configuración global de cobro:", e);
+  }
+}
 
 export const EMISOR_FISCAL_DEFAULT: EmisorFiscal = {
   rif: "J-31456789-2",
@@ -1351,18 +1500,37 @@ export function parseContractedEdition(raw: unknown): "bodega" | "fiscal" | "amb
 }
 
 /**
- * Devuelve la cuota mensual en USD según la edición contratada:
- * - Bodega: $15
- * - Fiscal: $25
- * - Ambas (Bodega + Fiscal): $35
+ * Devuelve la cuota mensual en USD según la edición contratada y la configuración global de Firebase:
+ * - Por defecto: Bodega $15, Fiscal $25, Ambas $35 (actualizable desde Firebase config/global)
  */
 export function getCuotaMensualPorEdicion(
-  edicion: "bodega" | "fiscal" | "ambas" | string | undefined | null
+  edicion: "bodega" | "fiscal" | "ambas" | string | undefined | null,
+  configOverride?: GlobalBillingConfig
 ): number {
+  const cfg = configOverride || getStoredGlobalBillingConfig();
   const parsed = parseContractedEdition(edicion);
-  if (parsed === "ambas") return 35;
-  if (parsed === "fiscal") return 25;
-  return 15;
+  if (parsed === "ambas") return cfg.precio_ambas_usd;
+  if (parsed === "fiscal") return cfg.precio_fiscal_usd;
+  return cfg.precio_bodega_usd;
+}
+
+/**
+ * Calcula la tarifa mensual efectiva para un cliente:
+ * - Si el documento individual del cliente define `cuota_personalizada_usd > 0`, se respeta esa tarifa especial.
+ * - De lo contrario, aplica siempre el precio universal vigente de Firebase (`config/global`).
+ */
+export function getEffectiveMonthlyFeeUsd(
+  license: Pick<RemoteClientLicense, "edicion_contratada" | "cuota_personalizada_usd">,
+  configOverride?: GlobalBillingConfig
+): number {
+  if (
+    typeof license.cuota_personalizada_usd === "number" &&
+    Number.isFinite(license.cuota_personalizada_usd) &&
+    license.cuota_personalizada_usd > 0
+  ) {
+    return license.cuota_personalizada_usd;
+  }
+  return getCuotaMensualPorEdicion(license.edicion_contratada, configOverride);
 }
 
 export function isEditionAuthorizedByLicense(
@@ -1703,6 +1871,8 @@ export function checkClientLicenseStatus(license: RemoteClientLicense): LicenseC
     mensajeAlerta = "Suscripción activa y en regla.";
   }
 
+  const billingCfg = getStoredGlobalBillingConfig();
+
   return {
     permitirAcceso,
     status,
@@ -1712,8 +1882,8 @@ export function checkClientLicenseStatus(license: RemoteClientLicense): LicenseC
     bloqueante,
     negocioNombre: license.nombre_negocio,
     edicion: license.edicion_contratada,
-    cuotaMensual: license.cuota_mensual_usd,
-    telefonoSoporte: SOPORTE_WHATSAPP,
+    cuotaMensual: getEffectiveMonthlyFeeUsd(license, billingCfg),
+    telefonoSoporte: billingCfg.whatsapp_soporte,
   };
 }
 

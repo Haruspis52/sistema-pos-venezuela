@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   ShieldAlert,
   AlertOctagon,
@@ -15,17 +15,26 @@ import {
   DollarSign,
   RefreshCw,
   AlertCircle,
+  Download,
 } from "lucide-react";
 import {
   RemoteClientLicense,
   LicenseCheckResult,
+  GlobalBillingConfig,
 } from "../types";
-import { SOPORTE_WHATSAPP, PAGO_MOVIL_COBRO } from "../mockDb";
+import {
+  getStoredProducts,
+  getStoredCategories,
+  getStoredGlobalBillingConfig,
+  getEffectiveMonthlyFeeUsd,
+} from "../mockDb";
+import { fetchGlobalBillingConfigFromFirestore } from "../services/licenseService";
 
 interface LicenseLockScreenProps {
   license: RemoteClientLicense;
   checkResult: LicenseCheckResult;
   bcvRate: number;
+  billingConfig?: GlobalBillingConfig;
   onSimulatePayment: () => void;
   onRetryVerification?: () => Promise<{ success: boolean; message: string }>;
 }
@@ -34,6 +43,7 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
   license,
   checkResult,
   bcvRate,
+  billingConfig,
   onSimulatePayment,
   onRetryVerification,
 }) => {
@@ -43,15 +53,176 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
     type: "success" | "error" | "info";
     text: string;
   } | null>(null);
+  const [exportFeedback, setExportFeedback] = useState<{
+    type: "success" | "info";
+    text: string;
+  } | null>(null);
 
+  const [liveCfg, setLiveCfg] = useState<GlobalBillingConfig>(
+    () => billingConfig || getStoredGlobalBillingConfig()
+  );
+
+  useEffect(() => {
+    if (billingConfig) {
+      setLiveCfg(billingConfig);
+    }
+  }, [billingConfig]);
+
+  useEffect(() => {
+    fetchGlobalBillingConfigFromFirestore()
+      .then((res) => {
+        if (res.found) {
+          setLiveCfg(res.config);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  const cfg = liveCfg;
   const isSuspended = license.estado_remoto === "SUSPENDIDO";
-  const cuotaUsd = license.cuota_mensual_usd;
+  const cuotaUsd = getEffectiveMonthlyFeeUsd(license, cfg);
   const cuotaVes = cuotaUsd * bcvRate;
 
   const copyToClipboard = (text: string, fieldName: string) => {
     navigator.clipboard.writeText(text);
     setCopiedField(fieldName);
     setTimeout(() => setCopiedField(null), 2000);
+  };
+
+  const handleExportInventoryCsv = () => {
+    const products = getStoredProducts();
+    if (!products || products.length === 0) {
+      setExportFeedback({
+        type: "info",
+        text: "No hay productos registrados en el inventario para exportar.",
+      });
+      return;
+    }
+
+    const categories = getStoredCategories();
+    const categoryMap = new Map<number, string>();
+    categories.forEach((c) => categoryMap.set(c.id, c.nombre));
+
+    const escapeCsv = (val: string | number | undefined | null) => {
+      const str = String(val ?? "");
+      return `"${str.replace(/"/g, '""')}"`;
+    };
+
+    const headers = [
+      "Codigo_Barras",
+      "Descripcion_Producto",
+      "Categoria",
+      "Unidad_Medida",
+      "Stock_Fisico_Actual",
+      "Stock_Minimo",
+      "Estatus_Existencia",
+      "Alicuota_IVA",
+      "Precio_Venta_USD",
+      `Precio_Venta_VES_Tasa_${bcvRate.toFixed(2)}`,
+      "Costo_PMP_USD",
+      "Costo_PMP_VES",
+      "Margen_Ganancia_Porc",
+      "Valuacion_Total_Costo_USD",
+      "Valuacion_Total_Costo_VES",
+      "Valuacion_Total_Venta_USD",
+      "Valuacion_Total_Venta_VES",
+    ];
+
+    let totalUnits = 0;
+    let totalCostUsd = 0;
+    let totalSaleUsd = 0;
+
+    const rows = products.map((p) => {
+      const stock = p.stock_actual || 0;
+      const minStock = p.stock_minimo || 5;
+      const catName = p.categoria_nombre || categoryMap.get(p.categoria_id) || "General";
+      const priceUsd = p.precio_venta || 0;
+      const priceVes = priceUsd * bcvRate;
+      const pmpUsd = p.costo_promedio_ponderado || p.precio_costo || 0;
+      const pmpVes = pmpUsd * bcvRate;
+      const alicuota = p.alicuota_iva === 0 ? "EXENTO (0%)" : "GENERAL (16%)";
+
+      let estatus = "OPTIMO";
+      if (stock <= 0) estatus = "AGOTADO";
+      else if (stock <= minStock) estatus = "STOCK BAJO";
+
+      const marginPct =
+        pmpUsd > 0 ? (((priceUsd - pmpUsd) / pmpUsd) * 100).toFixed(1) + "%" : "0.0%";
+      const prodCostUsd = stock > 0 ? stock * pmpUsd : 0;
+      const prodSaleUsd = stock > 0 ? stock * priceUsd : 0;
+
+      if (stock > 0) {
+        totalUnits += stock;
+        totalCostUsd += prodCostUsd;
+        totalSaleUsd += prodSaleUsd;
+      }
+
+      const rawBarcode = p.codigo_barras || "";
+      const formattedBarcode = rawBarcode ? `="${rawBarcode}"` : '""';
+
+      return [
+        formattedBarcode,
+        escapeCsv(p.nombre),
+        escapeCsv(catName),
+        escapeCsv(p.unidad_medida || "Pza"),
+        stock,
+        minStock,
+        escapeCsv(estatus),
+        escapeCsv(alicuota),
+        priceUsd.toFixed(2),
+        priceVes.toFixed(2),
+        pmpUsd.toFixed(4),
+        pmpVes.toFixed(2),
+        escapeCsv(marginPct),
+        prodCostUsd.toFixed(2),
+        (prodCostUsd * bcvRate).toFixed(2),
+        prodSaleUsd.toFixed(2),
+        (prodSaleUsd * bcvRate).toFixed(2),
+      ].join(",");
+    });
+
+    rows.push(
+      [
+        '"TOTALES"',
+        `"Total: ${products.length} productos"`,
+        '""',
+        '""',
+        totalUnits,
+        '""',
+        '""',
+        '""',
+        '""',
+        '""',
+        '""',
+        '""',
+        '""',
+        totalCostUsd.toFixed(2),
+        (totalCostUsd * bcvRate).toFixed(2),
+        totalSaleUsd.toFixed(2),
+        (totalSaleUsd * bcvRate).toFixed(2),
+      ].join(",")
+    );
+
+    const csvContent = "\uFEFF" + [headers.join(","), ...rows].join("\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const cleanBiz = (license.nombre_negocio || "inventario")
+      .toLowerCase()
+      .replace(/[^a-z0-9]/g, "_");
+    link.href = url;
+    link.setAttribute("download", `inventario_${cleanBiz}_${dateStamp}.csv`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+
+    setExportFeedback({
+      type: "success",
+      text: `Inventario descargado con éxito (${products.length} productos en formato Excel / CSV).`,
+    });
   };
 
   const handleRunVerification = async () => {
@@ -61,7 +232,7 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
     setIsVerifying(true);
     setVerifyFeedback({
       type: "info",
-      text: "Consultando estado en tu base de datos remota en Google Sheets...",
+      text: "Consultando estado de tu licencia...",
     });
 
     try {
@@ -88,7 +259,7 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
   };
 
   const whatsappMessage = encodeURIComponent(
-    `Hola! Saludos de *${license.nombre_negocio}* (ID: ${license.cliente_id}). Adjunto comprobante de Pago Móvil Banesco por Bs. ${cuotaVes.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ($${cuotaUsd} USD) para la mensualidad del sistema POS. Por favor reactivar el servicio.`
+    `Hola! Saludos de *${license.nombre_negocio}* (ID: ${license.cliente_id}). Adjunto comprobante de Pago Móvil (${cfg.banco}) por Bs. ${cuotaVes.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ($${cuotaUsd} USD) para la mensualidad del sistema POS. Por favor reactivar el servicio.`
   );
 
   return (
@@ -129,7 +300,13 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
           <div className="bg-[#1b1e2c] border border-slate-700/80 rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
             <div className="space-y-1 text-center sm:text-left">
               <span className="text-[11px] text-slate-400 uppercase font-mono tracking-wider font-bold">
-                Monto de la Mensualidad ({license.edicion_contratada === "bodega" ? "Edición Bodega" : "Edición Fiscal"})
+                Monto de la Mensualidad (
+                {license.edicion_contratada === "ambas"
+                  ? "Ambas Ediciones"
+                  : license.edicion_contratada === "fiscal"
+                  ? "Edición Fiscal"
+                  : "Edición Bodega"}
+                )
               </span>
               <div className="flex items-baseline gap-2 justify-center sm:justify-start">
                 <span className="text-2xl font-black text-amber-400">
@@ -177,7 +354,7 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
               {/* Banco */}
               <div
-                onClick={() => copyToClipboard(PAGO_MOVIL_COBRO.banco, "banco")}
+                onClick={() => copyToClipboard(cfg.banco, "banco")}
                 className="bg-[#0f1118] hover:bg-[#131722] border border-slate-700/80 hover:border-emerald-500/50 p-3 rounded-xl cursor-pointer transition-all flex flex-col justify-between group"
               >
                 <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono uppercase">
@@ -194,13 +371,13 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
                   )}
                 </div>
                 <div className="text-xs font-bold text-white mt-1 font-mono">
-                  {PAGO_MOVIL_COBRO.banco}
+                  {cfg.banco}
                 </div>
               </div>
 
               {/* Teléfono */}
               <div
-                onClick={() => copyToClipboard(PAGO_MOVIL_COBRO.telefono, "telefono")}
+                onClick={() => copyToClipboard(cfg.telefono_pago_movil, "telefono")}
                 className="bg-[#0f1118] hover:bg-[#131722] border border-slate-700/80 hover:border-emerald-500/50 p-3 rounded-xl cursor-pointer transition-all flex flex-col justify-between group"
               >
                 <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono uppercase">
@@ -217,13 +394,13 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
                   )}
                 </div>
                 <div className="text-xs font-bold text-emerald-300 mt-1 font-mono">
-                  {PAGO_MOVIL_COBRO.telefono}
+                  {cfg.telefono_pago_movil}
                 </div>
               </div>
 
               {/* Cédula */}
               <div
-                onClick={() => copyToClipboard(PAGO_MOVIL_COBRO.cedulaNum, "cedula")}
+                onClick={() => copyToClipboard(cfg.cedula_pago_movil_num, "cedula")}
                 className="bg-[#0f1118] hover:bg-[#131722] border border-slate-700/80 hover:border-emerald-500/50 p-3 rounded-xl cursor-pointer transition-all flex flex-col justify-between group"
               >
                 <div className="flex items-center justify-between text-[10px] text-slate-400 font-mono uppercase">
@@ -240,7 +417,7 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
                   )}
                 </div>
                 <div className="text-xs font-bold text-white mt-1 font-mono">
-                  {PAGO_MOVIL_COBRO.cedula}
+                  {cfg.cedula_pago_movil}
                 </div>
               </div>
             </div>
@@ -288,27 +465,22 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
             <button
               onClick={handleRunVerification}
               disabled={isVerifying}
-              className="w-full py-4 px-6 bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-700 hover:from-blue-500 hover:to-indigo-600 active:scale-[0.99] text-white rounded-2xl text-sm font-black transition-all flex items-center justify-center gap-3 shadow-xl shadow-blue-950/60 border border-blue-400/40 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed group"
+              className="w-full py-4 px-6 bg-gradient-to-r from-blue-600 via-indigo-600 to-blue-700 hover:from-blue-500 hover:to-indigo-600 active:scale-[0.99] text-white rounded-2xl text-sm font-black transition-all flex items-center justify-center gap-3 shadow-xl shadow-blue-950/40 border border-blue-400/50 cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed group"
             >
               <RefreshCw
-                className={`w-5 h-5 text-blue-200 transition-transform duration-500 ${
+                className={`w-5 h-5 text-white faraday-keep-white shrink-0 transition-transform duration-500 ${
                   isVerifying ? "animate-spin" : "group-hover:rotate-180"
                 }`}
               />
-              <div className="text-left sm:text-center">
-                <span className="block text-sm">
-                  {isVerifying ? "Consultando Base de Datos..." : "Reintentar Verificación Ahora"}
-                </span>
-                <span className="block text-[10px] font-normal text-blue-200/90 font-sans">
-                  Consulta tu Google Sheets al instante sin necesidad de cerrar el programa
-                </span>
-              </div>
+              <span className="text-sm text-white faraday-keep-white">
+                {isVerifying ? "Verificando licencia..." : "Reintentar Verificación Ahora"}
+              </span>
             </button>
 
             {/* Botón secundario: WhatsApp */}
             <div className="w-full">
               <a
-                href={`https://wa.me/${SOPORTE_WHATSAPP.replace(/[^0-9]/g, "")}?text=${whatsappMessage}`}
+                href={`https://wa.me/${cfg.whatsapp_digits}?text=${whatsappMessage}`}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 shadow-md shadow-emerald-950/40"
@@ -317,6 +489,30 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
                 <span>Enviar Comprobante por WhatsApp</span>
               </a>
             </div>
+
+            {/* Opción de portabilidad: Exportar inventario si decide no renovar */}
+            <div className="pt-1.5 border-t border-slate-800/80 space-y-2">
+              <button
+                type="button"
+                onClick={handleExportInventoryCsv}
+                className="w-full py-2.5 px-4 bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 border border-slate-700/80 rounded-xl text-xs font-semibold transition-all flex items-center justify-center gap-2 cursor-pointer"
+              >
+                <Download className="w-4 h-4 shrink-0" />
+                <span>¿No deseas continuar? Exportar mi inventario (Excel / CSV)</span>
+              </button>
+
+              {exportFeedback && (
+                <div
+                  className={`px-3 py-2 rounded-xl border text-[11px] text-center font-medium ${
+                    exportFeedback.type === "success"
+                      ? "bg-emerald-950/50 border-emerald-600/50 text-emerald-300"
+                      : "bg-amber-950/40 border-amber-500/40 text-amber-300"
+                  }`}
+                >
+                  {exportFeedback.text}
+                </div>
+              )}
+            </div>
           </div>
         </div>
 
@@ -324,7 +520,7 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
         <div className="bg-[#0e1017] px-6 py-3.5 border-t border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-slate-400 font-mono shrink-0">
           <div className="flex items-center gap-2">
             <Phone className="w-3.5 h-3.5 text-emerald-400" />
-            <span>Soporte &amp; Cobranzas: <strong className="text-white">{PAGO_MOVIL_COBRO.telefono}</strong> (Banesco C.I. {PAGO_MOVIL_COBRO.cedulaNum})</span>
+            <span>Soporte &amp; Cobranzas: <strong className="text-white">{cfg.telefono_pago_movil}</strong></span>
           </div>
           <div className="text-slate-500 text-[10px]">
             Reactivación remota al validar comprobante

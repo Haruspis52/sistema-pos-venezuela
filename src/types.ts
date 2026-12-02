@@ -327,16 +327,33 @@ export interface RemoteClientLicense {
   rif_cedula: string;              // Ej: "V-18492041-0"
   telefono_contacto: string;       // Ej: "+58 412-1234567"
   edicion_contratada: ContractedEdition;
-  cuota_mensual_usd: number;       // 15$ Bodega, 30$ Fiscal
+  cuota_mensual_usd: number;       // Tarifa mensual aplicable según edición y configuración global
+  cuota_personalizada_usd?: number; // Tarifa especial opcional en Firebase para un cliente puntual
   monto_instalacion_usd: number;   // 50$ Instalación inicial
   fecha_instalacion: string;       // "2026-09-01"
   fecha_vencimiento_actual: string; // "2026-10-15"
-  estado_remoto: 'ACTIVO' | 'SUSPENDIDO'; // Estado que tú cambias desde tu panel/Sheets
+  estado_remoto: 'ACTIVO' | 'SUSPENDIDO' | 'RENOVAR'; // Estado gestionado en Firebase Firestore (ACTIVO, RENOVAR, SUSPENDIDO)
   dias_gracia_offline_max: number;  // Días permitidos sin internet (ej: 3 a 5 días)
   ultimo_contacto_servidor: string; // Fecha y hora del último ping a la nube
   version_instalada?: string;      // Versión instalada en el equipo cliente (ej. "2.7.0")
   motivo_bloqueo?: string;         // Ej: "Mensualidad de Octubre pendiente. Reporte su pago al WhatsApp"
   observaciones?: string;
+}
+
+export interface GlobalBillingConfig {
+  precio_bodega_usd: number;
+  precio_fiscal_usd: number;
+  precio_ambas_usd: number;
+  monto_instalacion_usd: number;
+  banco: string;
+  codigo_banco: string;
+  telefono_pago_movil: string;
+  cedula_pago_movil: string;
+  cedula_pago_movil_num: string;
+  whatsapp_soporte: string;
+  whatsapp_digits: string;
+  titular: string;
+  actualizado_en?: string;
 }
 
 export interface LicenseCheckResult {

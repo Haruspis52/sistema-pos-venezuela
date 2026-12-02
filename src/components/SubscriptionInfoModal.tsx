@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import {
   CreditCard,
   Store,
@@ -18,16 +18,22 @@ import {
   AlertCircle,
   Clock,
 } from "lucide-react";
-import { RemoteClientLicense, LicenseCheckResult } from "../types";
+import {
+  RemoteClientLicense,
+  LicenseCheckResult,
+  GlobalBillingConfig,
+} from "../types";
 import {
   checkClientLicenseStatus,
   saveRemoteLicense,
   getRemoteLicense,
   parseFlexibleDate,
-  getCuotaMensualPorEdicion,
+  getStoredGlobalBillingConfig,
+  getEffectiveMonthlyFeeUsd,
 } from "../mockDb";
 import {
   fetchRemoteLicenseFromFirestore,
+  fetchGlobalBillingConfigFromFirestore,
   saveLicenseToFirestore,
 } from "../services/licenseService";
 
@@ -39,6 +45,8 @@ interface SubscriptionInfoModalProps {
   showToast: (msg: string) => void;
   currentEdition: "bodega" | "fiscal";
   bcvRate?: number;
+  billingConfig?: GlobalBillingConfig;
+  onUpdateBillingConfig?: (cfg: GlobalBillingConfig) => void;
 }
 
 export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
@@ -49,6 +57,8 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
   showToast,
   currentEdition,
   bcvRate = 36.5,
+  billingConfig,
+  onUpdateBillingConfig,
 }) => {
   const [isSyncing, setIsSyncing] = useState(false);
   const [copiedField, setCopiedField] = useState<string | null>(null);
@@ -58,23 +68,53 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
     timestamp?: string;
   } | null>(null);
 
+  const [localBillingCfg, setLocalBillingCfg] = useState<GlobalBillingConfig>(
+    () => billingConfig || getStoredGlobalBillingConfig()
+  );
+
+  useEffect(() => {
+    if (billingConfig) {
+      setLocalBillingCfg(billingConfig);
+    }
+  }, [billingConfig]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    fetchGlobalBillingConfigFromFirestore()
+      .then((res) => {
+        if (res.found) {
+          setLocalBillingCfg(res.config);
+          if (onUpdateBillingConfig) {
+            onUpdateBillingConfig(res.config);
+          }
+        }
+      })
+      .catch(() => {});
+  }, [isOpen]);
+
   if (!isOpen) return null;
 
+  const cfg = localBillingCfg;
   const licenseStatus: LicenseCheckResult = checkClientLicenseStatus(clientLicense);
   const diasRestantes = licenseStatus.diasRestantes;
 
-  // Montos de suscripción según la edición contratada ($15 Bodega, $25 Fiscal, $35 Ambas)
-  const montoUsd =
-    clientLicense.cuota_mensual_usd ||
-    getCuotaMensualPorEdicion(clientLicense.edicion_contratada || currentEdition);
+  // Montos de suscripción dinámicos desde configuración universal de Firebase (config/global)
+  const montoUsd = getEffectiveMonthlyFeeUsd(
+    {
+      edicion_contratada: clientLicense.edicion_contratada || currentEdition,
+      cuota_personalizada_usd: clientLicense.cuota_personalizada_usd,
+    },
+    cfg
+  );
   const montoVes = montoUsd * bcvRate;
 
-  // Datos de Pago Móvil requeridos
+  // Datos de Pago Móvil dinámicos
   const PAGO_MOVIL = {
-    cedula: "30988249",
-    telefono: "04129264885",
-    banco: "Banesco (0134)",
-    numeroReporte: "04129264885",
+    cedula: cfg.cedula_pago_movil_num,
+    telefono: cfg.telefono_pago_movil,
+    banco: cfg.banco,
+    codigoBanco: cfg.codigo_banco,
+    numeroReporte: cfg.telefono_pago_movil,
   };
 
   const handleCopy = (text: string, fieldId: string, label: string) => {
@@ -106,14 +146,23 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
     setIsSyncing(true);
     setSyncResult(null);
 
-    // 1. Prioridad: Firebase Firestore (< 50ms)
+    // 1. Prioridad: Firebase Firestore (< 50ms) — refresca tarifas/datos globales y estado de licencia en paralelo
     try {
-      const fsResult = await fetchRemoteLicenseFromFirestore(clientLicense.cliente_id);
+      const [globalCfgRes, fsResult] = await Promise.all([
+        fetchGlobalBillingConfigFromFirestore(),
+        fetchRemoteLicenseFromFirestore(clientLicense.cliente_id),
+      ]);
+      const latestGlobalCfg = globalCfgRes.config;
+      if (globalCfgRes.found && onUpdateBillingConfig) {
+        onUpdateBillingConfig(latestGlobalCfg);
+      }
+
       if (fsResult.success && fsResult.found && fsResult.license) {
         const fsLic = fsResult.license;
         const updated: RemoteClientLicense = {
           ...clientLicense,
           ...fsLic,
+          cuota_mensual_usd: getEffectiveMonthlyFeeUsd(fsLic, latestGlobalCfg),
           ultimo_contacto_servidor: new Date().toISOString(),
         };
 
@@ -124,10 +173,29 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
         if (updated.estado_remoto === "SUSPENDIDO") {
           setSyncResult({
             success: false,
-            message: `🚫 ATENCIÓN: El sistema figura como SUSPENDIDO en Firebase. El acceso a cobros y facturación quedará inhabilitado hasta reportar el pago.`,
+            message: fsResult.autoSuspended
+              ? `🚫 ATENCIÓN: Su suscripción venció el ${formatDateES(
+                  updated.fecha_vencimiento_actual
+                )} y el estado se actualizó automáticamente a SUSPENDIDO en Firebase.`
+              : `🚫 ATENCIÓN: El sistema figura como SUSPENDIDO en Firebase. El acceso a cobros y facturación quedará inhabilitado hasta reportar el pago.`,
             timestamp: new Date().toLocaleTimeString(),
           });
-          showToast(`🚫 Licencia SUSPENDIDA en Firebase.`);
+          showToast(
+            fsResult.autoSuspended
+              ? `🚫 Suscripción vencida: estado actualizado a SUSPENDIDO en Firebase.`
+              : `🚫 Licencia SUSPENDIDA en Firebase.`
+          );
+        } else if (fsResult.autoRenewed) {
+          setSyncResult({
+            success: true,
+            message: `🎉 ¡Renovación automática aplicada en Firebase! Nuevo vencimiento: ${formatDateES(
+              updated.fecha_vencimiento_actual
+            )} (${newCheck.diasRestantes} días activos).`,
+            timestamp: new Date().toLocaleTimeString(),
+          });
+          showToast(
+            `🎉 ¡Licencia renovada automáticamente hasta ${updated.fecha_vencimiento_actual}!`
+          );
         } else {
           setSyncResult({
             success: true,
@@ -217,11 +285,11 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
     }
   };
 
-  const whatsappLink = `https://wa.me/584129264885?text=${encodeURIComponent(
-    `Hola, adjunto el comprobante de Pago Móvil de la suscripción de FaradayPOS:\n\n• Negocio: ${clientLicense.nombre_negocio || "Comercio"}\n• RIF: ${clientLicense.rif_cedula || "N/A"}\n• Edición: ${currentEdition === "bodega" ? "Bodega y Mostrador" : "Fiscal SENIAT"}\n• Monto Pagado: $${montoUsd} USD (Bs. ${montoVes.toFixed(2)})\n• ID Licencia: ${clientLicense.cliente_id}\n\nPor favor registrar la renovación en el sistema. ¡Gracias!`
+  const whatsappLink = `https://wa.me/${cfg.whatsapp_digits}?text=${encodeURIComponent(
+    `Hola, adjunto el comprobante de Pago Móvil (${PAGO_MOVIL.banco}) de la suscripción de FaradayPOS:\n\n• Negocio: ${clientLicense.nombre_negocio || "Comercio"}\n• RIF: ${clientLicense.rif_cedula || "N/A"}\n• Edición: ${currentEdition === "bodega" ? "Bodega y Mostrador" : "Fiscal SENIAT"}\n• Monto Pagado: $${montoUsd} USD (Bs. ${montoVes.toFixed(2)})\n• ID Licencia: ${clientLicense.cliente_id}\n\nPor favor registrar la renovación en el sistema. ¡Gracias!`
   )}`;
 
-  const supportWhatsappLink = `https://wa.me/584129264885?text=${encodeURIComponent(
+  const supportWhatsappLink = `https://wa.me/${cfg.whatsapp_digits}?text=${encodeURIComponent(
     `Hola Soporte Técnico FaradayPOS, solicito asistencia para mi comercio:\n\n• Negocio: ${clientLicense.nombre_negocio || "Comercio"}\n• ID Licencia: ${clientLicense.cliente_id}\n• Edición: ${currentEdition === "bodega" ? "Bodega y Mostrador" : "Fiscal SENIAT"}\n• Consulta / Solicitud: `
   )}`;
 
@@ -373,7 +441,7 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
             </div>
 
             <p className="text-[11px] text-slate-400">
-              Tarifa fijada: <strong>15$ Edición Bodega</strong> / <strong>30$ Edición Fiscal</strong> calculada a la Tasa Oficial BCV del día (<strong>Bs. {bcvRate.toFixed(2)}</strong>).
+              Tarifa fijada: <strong>{cfg.precio_bodega_usd}$ Edición Bodega</strong> / <strong>{cfg.precio_fiscal_usd}$ Edición Fiscal</strong> calculada a la Tasa Oficial BCV del día (<strong>Bs. {bcvRate.toFixed(2)}</strong>).
             </p>
 
             {/* Grid de 3 campos copiables */}
@@ -432,9 +500,9 @@ export const SubscriptionInfoModal: React.FC<SubscriptionInfoModalProps> = ({
                 </div>
                 <button
                   type="button"
-                  onClick={() => handleCopy("0134", "banco", "Código de Banco Banesco")}
+                  onClick={() => handleCopy(PAGO_MOVIL.codigoBanco, "banco", `Código de ${PAGO_MOVIL.banco}`)}
                   className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors cursor-pointer"
-                  title="Copiar Código 0134"
+                  title={`Copiar Código ${PAGO_MOVIL.codigoBanco}`}
                 >
                   {copiedField === "banco" ? (
                     <Check className="w-3.5 h-3.5 text-emerald-400" />

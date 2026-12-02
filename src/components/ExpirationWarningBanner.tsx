@@ -13,13 +13,21 @@ import {
   ChevronDown,
   ChevronUp,
 } from "lucide-react";
-import { RemoteClientLicense, LicenseCheckResult } from "../types";
-import { SOPORTE_WHATSAPP, PAGO_MOVIL_COBRO } from "../mockDb";
+import {
+  RemoteClientLicense,
+  LicenseCheckResult,
+  GlobalBillingConfig,
+} from "../types";
+import {
+  getStoredGlobalBillingConfig,
+  getEffectiveMonthlyFeeUsd,
+} from "../mockDb";
 
 interface ExpirationWarningBannerProps {
   license: RemoteClientLicense;
   checkResult: LicenseCheckResult;
   bcvRate: number;
+  billingConfig?: GlobalBillingConfig;
   onOpenSubscriptionModal?: () => void;
 }
 
@@ -27,6 +35,7 @@ export const ExpirationWarningBanner: React.FC<ExpirationWarningBannerProps> = (
   license,
   checkResult,
   bcvRate,
+  billingConfig,
   onOpenSubscriptionModal,
 }) => {
   const [isDismissed, setIsDismissed] = useState(false);
@@ -37,7 +46,8 @@ export const ExpirationWarningBanner: React.FC<ExpirationWarningBannerProps> = (
   if (checkResult.bloqueante || isDismissed) return null;
   if (checkResult.diasRestantes > 5 && checkResult.status !== "POR_VENCER") return null;
 
-  const cuotaUsd = license.cuota_mensual_usd;
+  const cfg = billingConfig || getStoredGlobalBillingConfig();
+  const cuotaUsd = getEffectiveMonthlyFeeUsd(license, cfg);
   const cuotaVes = cuotaUsd * bcvRate;
 
   const copyToClipboard = (text: string, fieldName: string) => {
@@ -47,7 +57,7 @@ export const ExpirationWarningBanner: React.FC<ExpirationWarningBannerProps> = (
   };
 
   const whatsappMessage = encodeURIComponent(
-    `Hola! Saludos de *${license.nombre_negocio}* (ID: ${license.cliente_id}). Adjunto comprobante de Pago Móvil Banesco por Bs. ${cuotaVes.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ($${cuotaUsd} USD) para renovar la mensualidad antes de la fecha de corte. Muchas gracias.`
+    `Hola! Saludos de *${license.nombre_negocio}* (ID: ${license.cliente_id}). Adjunto comprobante de Pago Móvil (${cfg.banco}) por Bs. ${cuotaVes.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ($${cuotaUsd} USD) para renovar la mensualidad antes de la fecha de corte. Muchas gracias.`
   );
 
   return (
@@ -109,13 +119,13 @@ export const ExpirationWarningBanner: React.FC<ExpirationWarningBannerProps> = (
         </div>
       </div>
 
-      {/* Tarjeta Desplegable con Datos de Pago Móvil Banesco */}
+      {/* Tarjeta Desplegable con Datos de Pago Móvil */}
       {showDetails && (
         <div className="mt-3 pt-3 border-t border-amber-500/30 space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             {/* Banco */}
             <div
-              onClick={() => copyToClipboard(PAGO_MOVIL_COBRO.banco, "banco")}
+              onClick={() => copyToClipboard(cfg.banco, "banco")}
               className="bg-[#12141c] hover:bg-[#161922] border border-amber-500/30 hover:border-amber-400 p-2.5 rounded-xl cursor-pointer transition-all flex flex-col justify-between group"
             >
               <div className="flex items-center justify-between text-[10px] text-amber-300/80 font-mono uppercase">
@@ -132,13 +142,13 @@ export const ExpirationWarningBanner: React.FC<ExpirationWarningBannerProps> = (
                 )}
               </div>
               <div className="text-xs font-bold text-white mt-1 font-mono">
-                {PAGO_MOVIL_COBRO.banco}
+                {cfg.banco}
               </div>
             </div>
 
             {/* Teléfono */}
             <div
-              onClick={() => copyToClipboard(PAGO_MOVIL_COBRO.telefono, "telefono")}
+              onClick={() => copyToClipboard(cfg.telefono_pago_movil, "telefono")}
               className="bg-[#12141c] hover:bg-[#161922] border border-amber-500/30 hover:border-amber-400 p-2.5 rounded-xl cursor-pointer transition-all flex flex-col justify-between group"
             >
               <div className="flex items-center justify-between text-[10px] text-amber-300/80 font-mono uppercase">
@@ -155,13 +165,13 @@ export const ExpirationWarningBanner: React.FC<ExpirationWarningBannerProps> = (
                 )}
               </div>
               <div className="text-xs font-bold text-amber-300 mt-1 font-mono">
-                {PAGO_MOVIL_COBRO.telefono}
+                {cfg.telefono_pago_movil}
               </div>
             </div>
 
             {/* Cédula */}
             <div
-              onClick={() => copyToClipboard(PAGO_MOVIL_COBRO.cedulaNum, "cedula")}
+              onClick={() => copyToClipboard(cfg.cedula_pago_movil_num, "cedula")}
               className="bg-[#12141c] hover:bg-[#161922] border border-amber-500/30 hover:border-amber-400 p-2.5 rounded-xl cursor-pointer transition-all flex flex-col justify-between group"
             >
               <div className="flex items-center justify-between text-[10px] text-amber-300/80 font-mono uppercase">
@@ -178,7 +188,7 @@ export const ExpirationWarningBanner: React.FC<ExpirationWarningBannerProps> = (
                 )}
               </div>
               <div className="text-xs font-bold text-white mt-1 font-mono">
-                {PAGO_MOVIL_COBRO.cedula}
+                {cfg.cedula_pago_movil}
               </div>
             </div>
           </div>
@@ -188,7 +198,7 @@ export const ExpirationWarningBanner: React.FC<ExpirationWarningBannerProps> = (
               Monto a transferir: <strong className="text-amber-300 font-mono">${cuotaUsd} USD</strong> (Bs. {cuotaVes.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}) a tasa BCV Bs. {bcvRate.toFixed(2)}
             </div>
             <a
-              href={`https://wa.me/${SOPORTE_WHATSAPP.replace(/[^0-9]/g, "")}?text=${whatsappMessage}`}
+              href={`https://wa.me/${cfg.whatsapp_digits}?text=${whatsappMessage}`}
               target="_blank"
               rel="noopener noreferrer"
               className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 shadow-md"

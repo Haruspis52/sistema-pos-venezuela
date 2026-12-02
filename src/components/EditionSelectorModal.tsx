@@ -11,15 +11,19 @@ import {
   AlertCircle,
   Loader2,
 } from "lucide-react";
-import { RemoteClientLicense, ContractedEdition } from "../types";
+import { RemoteClientLicense, ContractedEdition, GlobalBillingConfig } from "../types";
 import {
   unlockFiscalEdition,
   revokeFiscalEdition,
   getRemoteLicense,
   saveRemoteLicense,
   parseContractedEdition,
+  getStoredGlobalBillingConfig,
 } from "../mockDb";
-import { fetchRemoteLicenseFromFirestore } from "../services/licenseService";
+import {
+  fetchRemoteLicenseFromFirestore,
+  fetchGlobalBillingConfigFromFirestore,
+} from "../services/licenseService";
 
 interface EditionSelectorModalProps {
   isOpen: boolean;
@@ -29,6 +33,7 @@ interface EditionSelectorModalProps {
   isFirstRun?: boolean;
   clientLicense?: RemoteClientLicense;
   onUpdateLicense?: (license: RemoteClientLicense) => void;
+  billingConfig?: GlobalBillingConfig;
 }
 
 export const EditionSelectorModal: React.FC<EditionSelectorModalProps> = ({
@@ -39,7 +44,12 @@ export const EditionSelectorModal: React.FC<EditionSelectorModalProps> = ({
   isFirstRun = false,
   clientLicense,
   onUpdateLicense,
+  billingConfig,
 }) => {
+  const [liveCfg, setLiveCfg] = useState<GlobalBillingConfig>(
+    () => billingConfig || getStoredGlobalBillingConfig()
+  );
+  const cfg = liveCfg;
   const [showCodePrompt, setShowCodePrompt] = useState(false);
   const [targetPromptEdition, setTargetPromptEdition] = useState<"bodega" | "fiscal">("fiscal");
   const [codeInput, setCodeInput] = useState("");
@@ -52,12 +62,25 @@ export const EditionSelectorModal: React.FC<EditionSelectorModalProps> = ({
   );
 
   useEffect(() => {
+    if (billingConfig) {
+      setLiveCfg(billingConfig);
+    }
+  }, [billingConfig]);
+
+  useEffect(() => {
     if (isOpen) {
       setShowCodePrompt(false);
       setCodeInput("");
       setErrorMsg(null);
       const lic = clientLicense || getRemoteLicense();
       setSyncedEdition(parseContractedEdition(lic.edicion_contratada));
+
+      // Actualizar tarifas universales desde Firebase (config/global)
+      fetchGlobalBillingConfigFromFirestore()
+        .then((res) => {
+          if (res.found) setLiveCfg(res.config);
+        })
+        .catch(() => {});
 
       // Consultar en segundo plano el estado real en Firebase al abrir el modal
       if (lic.cliente_id) {
@@ -238,10 +261,10 @@ export const EditionSelectorModal: React.FC<EditionSelectorModalProps> = ({
                   }`}
                 >
                   {syncedEdition === "ambas"
-                    ? "Actualmente posee Ambas Ediciones Habilitadas"
+                    ? `Actualmente posee Ambas Ediciones Habilitadas ($${cfg.precio_ambas_usd}/mes)`
                     : syncedEdition === "fiscal"
-                    ? "Actualmente posee la Edición Fiscal ($30/mes)"
-                    : "Actualmente posee la Edición Bodega ($15/mes)"}
+                    ? `Actualmente posee la Edición Fiscal ($${cfg.precio_fiscal_usd}/mes)`
+                    : `Actualmente posee la Edición Bodega ($${cfg.precio_bodega_usd}/mes)`}
                 </span>
               </div>
               <p className="text-xs text-slate-400 mt-0.5">
@@ -283,7 +306,7 @@ export const EditionSelectorModal: React.FC<EditionSelectorModalProps> = ({
                   {isBodegaAuthorizedInFirebase ? (
                     <span className="text-[11px] font-bold text-amber-300 bg-amber-950/60 px-2 py-0.5 rounded-md border border-amber-800/50 font-mono flex items-center gap-1">
                       <Check className="w-3 h-3 text-emerald-400" />
-                      <span>Autorizada en Firebase ($15/mes)</span>
+                      <span>Autorizada en Firebase (${cfg.precio_bodega_usd}/mes)</span>
                     </span>
                   ) : (
                     <span className="text-[11px] font-bold text-rose-300 bg-rose-950/60 px-2 py-0.5 rounded-md border border-rose-800/50 font-mono flex items-center gap-1">
@@ -380,7 +403,7 @@ export const EditionSelectorModal: React.FC<EditionSelectorModalProps> = ({
                   {isFiscalAuthorizedInFirebase ? (
                     <span className="text-[11px] font-bold text-emerald-300 bg-emerald-950/60 px-2 py-0.5 rounded-md border border-emerald-800/50 font-mono flex items-center gap-1">
                       <Check className="w-3 h-3 text-emerald-400" />
-                      <span>Autorizada en Firebase ($30/mes)</span>
+                      <span>Autorizada en Firebase (${cfg.precio_fiscal_usd}/mes)</span>
                     </span>
                   ) : (
                     <span className="text-[11px] font-bold text-rose-300 bg-rose-950/60 px-2 py-0.5 rounded-md border border-rose-800/50 font-mono flex items-center gap-1">
@@ -446,7 +469,7 @@ export const EditionSelectorModal: React.FC<EditionSelectorModalProps> = ({
                 ) : (
                   <>
                     <Lock className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Desbloquear Edición Fiscal ($25/mes)</span>
+                    <span>Desbloquear Edición Fiscal (${cfg.precio_fiscal_usd}/mes)</span>
                   </>
                 )}
               </button>
