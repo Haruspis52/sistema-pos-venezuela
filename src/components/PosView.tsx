@@ -33,6 +33,7 @@ import {
   saveThermalPaperWidth,
   ThermalPaperWidth,
 } from "../utils/thermalPrinter";
+import { calculateFiscalTotals } from "../utils/fiscalCalculator";
 import {
   useResizableColumns,
   ColumnResizeHandle,
@@ -220,67 +221,17 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
   }, [products, deferredSearchQuery]);
 
   // Detailed Fiscal Breakdown
-  const fiscalTotals = useMemo(() => {
-    let rawBaseExentaUsd = 0;
-    let rawBaseImponibleUsd = 0;
-
-    cart.forEach((item) => {
-      if (item.alicuota_iva === 0) {
-        rawBaseExentaUsd += item.subtotal;
-      } else {
-        rawBaseImponibleUsd += item.subtotal;
-      }
-    });
-
-    const baseExentaUsd = Math.round(rawBaseExentaUsd * 100) / 100;
-    const baseImponibleUsd = Math.round(rawBaseImponibleUsd * 100) / 100;
-    const ivaUsd = Math.round(baseImponibleUsd * 0.16 * 100) / 100; // 16% IVA General
-    const subtotalConIvaUsd = Math.round((baseExentaUsd + baseImponibleUsd + ivaUsd) * 100) / 100;
-
-    // En modo Pago Mixto, el IGTF 3% se calcula únicamente sobre el monto abonado en divisas ($)
-    const isMixto = paymentMethod === "Pago Mixto ($ + Bs)";
-    const rawMixtoUsd = Math.max(0, parseFloat(mixtoUsdInput) || 0);
-    const mixtoBaseUsd = isMixto ? Math.min(subtotalConIvaUsd, rawMixtoUsd) : subtotalConIvaUsd;
-
-    const igtfUsd =
-      aplicaIgtf && mixtoBaseUsd > 0 ? Math.round(mixtoBaseUsd * 0.03 * 100) / 100 : 0;
-    const totalUsd = Math.round((subtotalConIvaUsd + igtfUsd) * 100) / 100;
-
-    // Restante en Bs cuando es Pago Mixto
-    const mixtoRemainingUsd = isMixto
-      ? Math.max(0, Math.round((subtotalConIvaUsd - mixtoBaseUsd) * 100) / 100)
-      : 0;
-    const mixtoRemainingVes = Math.round(mixtoRemainingUsd * bcvRate * 100) / 100;
-    const mixtoTotalUsdToDeliver = Math.round((mixtoBaseUsd + igtfUsd) * 100) / 100;
-
-    // Equivalencias en Bolívares (VES) a Tasa BCV redondeadas al céntimo (Reglamento Ley IVA)
-    const baseExentaVes = Math.round(baseExentaUsd * bcvRate * 100) / 100;
-    const baseImponibleVes = Math.round(baseImponibleUsd * bcvRate * 100) / 100;
-    const ivaVes = Math.round(ivaUsd * bcvRate * 100) / 100;
-    const igtfVes = Math.round(igtfUsd * bcvRate * 100) / 100;
-    const totalVes = Math.round(totalUsd * bcvRate * 100) / 100;
-
-    const totalItems = cart.reduce((sum, item) => sum + item.cantidad, 0);
-
-    return {
-      baseExentaUsd,
-      baseImponibleUsd,
-      ivaUsd,
-      subtotalConIvaUsd,
-      igtfUsd,
-      totalUsd,
-      baseExentaVes,
-      baseImponibleVes,
-      ivaVes,
-      igtfVes,
-      totalVes,
-      totalItems,
-      mixtoBaseUsd,
-      mixtoRemainingUsd,
-      mixtoRemainingVes,
-      mixtoTotalUsdToDeliver,
-    };
-  }, [cart, aplicaIgtf, bcvRate, paymentMethod, mixtoUsdInput]);
+  const fiscalTotals = useMemo(
+    () =>
+      calculateFiscalTotals({
+        cart,
+        aplicaIgtf,
+        bcvRate,
+        paymentMethod,
+        mixtoUsdInput,
+      }),
+    [cart, aplicaIgtf, bcvRate, paymentMethod, mixtoUsdInput]
+  );
 
   // Change Calculation (en USD o Bs. según el método)
   const changeAmount = useMemo(() => {
