@@ -38,6 +38,23 @@ describe("Integridad del Servidor de Producción y Actualizador (Regresión 'Not
     expect(updateBat).toContain("npm install --include=dev");
     expect(startBat).toContain('if not exist "dist\\index.html"');
     expect(startBat).toContain('if not exist "dist\\assets"');
+    expect(startBat).toContain("/api/health");
+  });
+
+  it("INICIAR_EN_SEGUNDO_PLANO.vbs espera activamente a /api/health sin falsos positivos de netstat", () => {
+    const vbsSource = fs.readFileSync(
+      path.join(ROOT_DIR, "INICIAR_EN_SEGUNDO_PLANO.vbs"),
+      "utf-8"
+    );
+    const vbsCodeOnly = vbsSource
+      .split(/\r?\n/)
+      .filter((line) => !line.trim().startsWith("'"))
+      .join("\n");
+
+    expect(vbsCodeOnly).toContain("http://127.0.0.1:3000/api/health");
+    expect(vbsCodeOnly).toContain("IsServerReady");
+    expect(vbsCodeOnly).not.toContain("findstr :3000");
+    expect(vbsCodeOnly).not.toContain("netstat -ano");
   });
 
   it("si existe compilación en dist/, contiene index.html válido y server.cjs", () => {

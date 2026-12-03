@@ -1859,6 +1859,20 @@ FORMA DE PAGO:                                    ${sale.metodo_pago || "Efectiv
   httpServer = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Servidor de inventario corriendo en http://0.0.0.0:${PORT}`);
   });
+
+  httpServer.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EADDRINUSE") {
+      console.error(
+        `[FaradayPOS] El puerto ${PORT} ya está en uso (es probable que el servidor ya esté abierto en segundo plano).`
+      );
+    } else {
+      console.error("[FaradayPOS] Error iniciando el servidor HTTP:", err.message || err);
+    }
+    process.exit(1);
+  });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error("[FaradayPOS] Error fatal durante el arranque del servidor:", err);
+  process.exit(1);
+});
