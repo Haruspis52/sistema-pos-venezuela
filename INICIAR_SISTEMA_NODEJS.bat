@@ -24,7 +24,8 @@ echo.
 REM Verificar node_modules
 if exist "node_modules" goto :DEPS_OK
 echo [AVISO] Las librerias no estan instaladas. Ejecutando instalacion inicial...
-call npm install
+set "NODE_ENV="
+call npm install --include=dev
 if errorlevel 1 goto :SERVER_ERROR
 
 :DEPS_OK
@@ -45,6 +46,7 @@ echo.
 
 if not exist "dist\server.cjs" goto :RUN_DEV
 if not exist "dist\index.html" goto :RUN_DEV
+if not exist "dist\assets" goto :RUN_DEV
 
 echo [MODO PRODUCCION] Iniciando servidor ligero optimizado para bajo consumo de RAM...
 set "NODE_ENV=production"

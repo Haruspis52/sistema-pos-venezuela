@@ -167,12 +167,152 @@ async function startServer() {
     });
   });
 
-  // Frontend Readiness Check (ensures Vite module graph has compiled entry points after update)
+  const runChildCommand = (
+    command: string,
+    timeoutMs: number
+  ): Promise<{ ok: boolean; stdout: string; stderr: string; error?: string }> => {
+    return new Promise((resolve) => {
+      const childEnv: NodeJS.ProcessEnv = { ...process.env };
+      // CRITICAL: Never inherit NODE_ENV=production into npm install / npm run build,
+      // otherwise npm omits & prunes devDependencies (esbuild, tailwindcss, tsx, typescript)
+      // causing vite build to delete dist/index.html and crash!
+      delete childEnv.NODE_ENV;
+
+      exec(
+        command,
+        {
+          cwd: process.cwd(),
+          env: childEnv,
+          timeout: timeoutMs,
+          maxBuffer: 10 * 1024 * 1024,
+          windowsHide: true,
+        },
+        (error, stdout, stderr) => {
+          if (error) {
+            resolve({
+              ok: false,
+              stdout: String(stdout || ""),
+              stderr: String(stderr || ""),
+              error: String(stderr || error.message || "Error ejecutando comando").trim(),
+            });
+          } else {
+            resolve({
+              ok: true,
+              stdout: String(stdout || ""),
+              stderr: String(stderr || ""),
+            });
+          }
+        }
+      );
+    });
+  };
+
+  const runPostUpdateInstallAndBuild = async (
+    depsChanged: boolean,
+    hasNodeModules: boolean
+  ): Promise<{ ok: boolean; error?: string; notes: string[] }> => {
+    const notes: string[] = [];
+    const cwd = process.cwd();
+    const distDir = path.join(cwd, "dist");
+    const distIndex = path.join(distDir, "index.html");
+    const distServer = path.join(distDir, "server.cjs");
+    const distBackupDir = path.join(cwd, "dist_backup_tmp");
+    const esbuildBin = path.join(
+      cwd,
+      "node_modules",
+      ".bin",
+      process.platform === "win32" ? "esbuild.cmd" : "esbuild"
+    );
+    const missingDevBuildTools = !fs.existsSync(esbuildBin);
+
+    if (!hasNodeModules || depsChanged || missingDevBuildTools) {
+      console.log("[Updater] Instalando dependencias completas (--include=dev)...");
+      const installRes = await runChildCommand("npm install --include=dev --no-audit --no-fund", 300000);
+      if (!installRes.ok) {
+        console.error("[Updater] Falló npm install:", installRes.error);
+        return {
+          ok: false,
+          error: `Fallo en npm install: ${installRes.error || "Timeout o error de red"}`,
+          notes,
+        };
+      }
+      notes.push("Dependencias de Node.js instaladas correctamente.");
+    }
+
+    const shouldRebuildProd =
+      process.env.NODE_ENV === "production" ||
+      fs.existsSync(distIndex) ||
+      fs.existsSync(distServer);
+
+    if (shouldRebuildProd) {
+      let hasBackup = false;
+      if (fs.existsSync(distIndex)) {
+        try {
+          if (fs.existsSync(distBackupDir)) {
+            fs.rmSync(distBackupDir, { recursive: true, force: true });
+          }
+          fs.cpSync(distDir, distBackupDir, { recursive: true });
+          hasBackup = true;
+        } catch (bkErr: any) {
+          console.warn("[Updater] No se pudo respaldar dist/ antes de compilar:", bkErr?.message);
+        }
+      }
+
+      console.log("[Updater] Compilando aplicación de producción (npm run build)...");
+      const buildRes = await runChildCommand("npm run build", 180000);
+      const indexReady = fs.existsSync(distIndex);
+
+      if (!buildRes.ok || !indexReady) {
+        console.error("[Updater] Falló npm run build:", buildRes.error || "dist/index.html no generado");
+        // Restaurar respaldo anterior de dist/ para evitar pantalla "Not Found"
+        if (hasBackup && fs.existsSync(distBackupDir)) {
+          try {
+            fs.mkdirSync(distDir, { recursive: true });
+            fs.cpSync(distBackupDir, distDir, { recursive: true, force: true });
+            notes.push("Se restauró la compilación anterior para mantener el sistema operativo.");
+          } catch (restoreErr: any) {
+            console.warn("[Updater] Error restaurando respaldo de dist/:", restoreErr?.message);
+          }
+        }
+        try {
+          if (fs.existsSync(distBackupDir)) {
+            fs.rmSync(distBackupDir, { recursive: true, force: true });
+          }
+        } catch {}
+
+        return {
+          ok: false,
+          error: `Fallo al compilar la nueva versión (npm run build): ${buildRes.error || "No se generó dist/index.html"}`,
+          notes,
+        };
+      }
+
+      try {
+        if (fs.existsSync(distBackupDir)) {
+          fs.rmSync(distBackupDir, { recursive: true, force: true });
+        }
+      } catch {}
+      notes.push("Compilación de producción (dist/) generada correctamente.");
+    }
+
+    return { ok: true, notes };
+  };
+
+  // Frontend Readiness Check (ensures Vite module graph or production dist/index.html is ready after update)
   app.get("/api/system/ready", async (_req, res) => {
     try {
       if (viteServer) {
         await viteServer.transformRequest("/src/main.tsx");
         await viteServer.transformRequest("/src/App.tsx");
+      } else {
+        const distIndex = path.join(process.cwd(), "dist", "index.html");
+        if (!fs.existsSync(distIndex)) {
+          return res.status(503).json({
+            ready: false,
+            version: getLiveAppVersion(),
+            error: "Compilación de producción (dist/index.html) no encontrada.",
+          });
+        }
       }
       return res.json({
         ready: true,
@@ -424,15 +564,17 @@ async function startServer() {
 
         if (gitResult.success) {
           const afterDepsSig = readPackageDepsSignature();
-          if (!hasNodeModules || (beforeDepsSig && afterDepsSig && beforeDepsSig !== afterDepsSig)) {
-            await new Promise<void>((resolve) => {
-              exec("npm install --no-audit --no-fund", { timeout: 60000 }, () => resolve());
-            });
-          }
+          const depsChanged = Boolean(beforeDepsSig && afterDepsSig && beforeDepsSig !== afterDepsSig);
+          const buildOutcome = await runPostUpdateInstallAndBuild(depsChanged, hasNodeModules);
 
-          if (process.env.NODE_ENV === "production") {
-            await new Promise<void>((resolve) => {
-              exec("npm run build", { timeout: 60000 }, () => resolve());
+          if (!buildOutcome.ok) {
+            return res.json({
+              success: false,
+              method: "git",
+              message: "El código se descargó con Git, pero falló la compilación local.",
+              error: buildOutcome.error,
+              manualInstruction:
+                "Cierra el servidor actual y ejecuta con doble clic: scripts\\actualizar_sistema.bat",
             });
           }
 
@@ -443,7 +585,7 @@ async function startServer() {
             method: "git",
             newVersion: getLiveAppVersion(),
             message: "¡Actualización descargada y preparada con éxito usando Git!",
-            output: gitResult.output,
+            output: [gitResult.output, ...buildOutcome.notes].filter(Boolean).join("\n"),
           });
         }
         console.warn("Git pull falló. Pasando a descarga directa ZIP desde GitHub...");
@@ -546,30 +688,20 @@ async function startServer() {
         extractedCount++;
       }
 
-      // Ejecutar npm install ÚNICAMENTE si cambiaron las dependencias en package.json o falta node_modules
-      // (Evita que Vite re-empaquete node_modules/.vite innecesariamente produciendo error 504 Outdated Optimize Dep)
+      // Ejecutar npm install (--include=dev sin NODE_ENV=production) y compilar de forma segura
       const afterDepsSig = readPackageDepsSignature();
-      const depsChanged = !hasNodeModules || (beforeDepsSig && afterDepsSig && beforeDepsSig !== afterDepsSig);
+      const depsChanged = Boolean(beforeDepsSig && afterDepsSig && beforeDepsSig !== afterDepsSig);
+      const buildOutcome = await runPostUpdateInstallAndBuild(depsChanged, hasNodeModules);
 
-      if (depsChanged) {
-        try {
-          console.log("[Updater] Nuevas dependencias detectadas en package.json. Ejecutando npm install...");
-          await new Promise<void>((resolve) => {
-            exec("npm install --no-audit --no-fund", { timeout: 60000 }, () => resolve());
-          });
-        } catch (npmErr) {
-          console.warn("npm install tras actualización ZIP:", npmErr);
-        }
-      }
-
-      if (process.env.NODE_ENV === "production") {
-        try {
-          await new Promise<void>((resolve) => {
-            exec("npm run build", { timeout: 60000 }, () => resolve());
-          });
-        } catch (buildErr) {
-          console.warn("npm run build tras actualización ZIP:", buildErr);
-        }
+      if (!buildOutcome.ok) {
+        return res.json({
+          success: false,
+          method: "direct_zip",
+          message: `Los ${extractedCount} archivos se descargaron, pero falló la compilación local.`,
+          error: buildOutcome.error,
+          manualInstruction:
+            "Cierra el programa y ejecuta con doble clic: scripts\\actualizar_sistema.bat (o ejecuta 'npm install --include=dev' y 'npm run build').",
+        });
       }
 
       // Invalidar caché de módulos de Vite y pre-compilar los puntos de entrada antes de responder al navegador
@@ -580,7 +712,11 @@ async function startServer() {
         method: "direct_zip",
         newVersion: getLiveAppVersion(),
         message: `¡Actualización a v${getLiveAppVersion()} aplicada y compilada con éxito desde GitHub! (${extractedCount} archivos actualizados).`,
-        output: `Se actualizaron ${extractedCount} archivos de forma atómica desde ${cleanRepo}/main (vía ${usedUrl || "GitHub ZIP"}).\nCaché de módulos Vite sincronizada y lista para recargar.`,
+        output: [
+          `Se actualizaron ${extractedCount} archivos de forma atómica desde ${cleanRepo}/main (vía ${usedUrl || "GitHub ZIP"}).`,
+          ...buildOutcome.notes,
+          "Sistema sincronizado y listo para recargar.",
+        ].join("\n"),
       });
     } catch (zipError: any) {
       console.error("Error al procesar actualización directa ZIP:", zipError);
@@ -1637,15 +1773,30 @@ FORMA DE PAGO:                                    ${sale.metodo_pago || "Efectiv
   });
 
   // Vite middleware for development vs static build for production
-  if (process.env.NODE_ENV !== "production") {
-    const { createServer: createViteServer } = await import("vite");
-    viteServer = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
-    app.use(viteServer.middlewares);
-  } else {
-    const distPath = path.join(process.cwd(), "dist");
+  const distPath = path.join(process.cwd(), "dist");
+  const distIndexPath = path.join(distPath, "index.html");
+  let useProductionStatic = process.env.NODE_ENV === "production" && fs.existsSync(distIndexPath);
+
+  if (!useProductionStatic) {
+    if (process.env.NODE_ENV === "production") {
+      console.warn(
+        "[FaradayPOS] Aviso: dist/index.html no existe en modo producción. Activando motor Vite automáticamente para evitar error 'Not Found'..."
+      );
+    }
+    try {
+      const { createServer: createViteServer } = await import("vite");
+      viteServer = await createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa",
+      });
+      app.use(viteServer.middlewares);
+    } catch (viteErr: any) {
+      console.error("[FaradayPOS] No se pudo iniciar Vite como respaldo:", viteErr?.message || viteErr);
+      useProductionStatic = true;
+    }
+  }
+
+  if (useProductionStatic) {
     app.use(
       "/assets",
       express.static(path.join(distPath, "assets"), {
@@ -1665,7 +1816,43 @@ FORMA DE PAGO:                                    ${sale.metodo_pago || "Efectiv
     );
     app.get("*", (_req, res) => {
       res.setHeader("Cache-Control", "no-cache");
-      res.sendFile(path.join(distPath, "index.html"));
+      if (fs.existsSync(distIndexPath)) {
+        return res.sendFile(distIndexPath);
+      }
+      return res.status(503).send(`<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FaradayPOS - Compilación Incompleta</title>
+  <style>
+    body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px; }
+    .card { max-width: 560px; background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 28px; box-shadow: 0 20px 40px rgba(0,0,0,0.45); }
+    h1 { margin: 0 0 12px; font-size: 20px; color: #fbbf24; }
+    p { margin: 0 0 14px; font-size: 14px; line-height: 1.6; color: #cbd5e1; }
+    code { background: #0f172a; color: #34d399; padding: 3px 8px; border-radius: 6px; font-family: monospace; font-size: 13px; }
+    .steps { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 14px 18px; margin: 16px 0; font-size: 13px; color: #e2e8f0; }
+    .steps li { margin: 6px 0; }
+    button { background: #2563eb; color: #fff; border: none; padding: 10px 18px; border-radius: 10px; font-weight: 700; cursor: pointer; font-size: 13px; }
+    button:hover { background: #1d4ed8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Compilación de FaradayPOS pendiente o incompleta</h1>
+    <p>No se encontró el archivo <code>dist/index.html</code>. Esto ocurre si una actualización se interrumpió antes de terminar de compilar.</p>
+    <div class="steps">
+      <strong>Cómo solucionarlo en 1 minuto (tus datos están seguros):</strong>
+      <ol>
+        <li>Cierra la ventana negra del servidor Node.js.</li>
+        <li>Ejecuta con doble clic <code>scripts\\actualizar_sistema.bat</code> (o corre <code>npm install --include=dev</code> y luego <code>npm run build</code>).</li>
+        <li>Vuelve a abrir <code>INICIAR_SISTEMA_NODEJS.bat</code>.</li>
+      </ol>
+    </div>
+    <button onclick="location.reload()">Reintentar cargar</button>
+  </div>
+</body>
+</html>`);
     });
   }
 

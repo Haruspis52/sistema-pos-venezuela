@@ -181,7 +181,7 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
   const copyBatScript = (type: "actualizar" | "iniciar") => {
     const text =
       type === "actualizar"
-        ? `@echo off\r\ncd /d "%~dp0.."\r\ntitle Actualizador POS\r\ncolor 0A\r\necho [1/3] Descargando actualizaciones de GitHub...\r\ngit pull origin main\r\necho [2/3] Instalando dependencias y librerias nuevas...\r\ncall npm install --no-audit --no-fund\r\necho [3/3] Compilando aplicacion...\r\ncall npm run build\r\necho Actualizacion completada con exito.\r\npause`
+        ? `@echo off\r\ncd /d "%~dp0.."\r\ntitle Actualizador POS\r\ncolor 0A\r\necho [1/3] Descargando actualizaciones de GitHub...\r\ngit pull origin main\r\necho [2/3] Instalando dependencias y librerias nuevas...\r\nset "NODE_ENV="\r\ncall npm install --include=dev --no-audit --no-fund\r\necho [3/3] Compilando aplicacion...\r\ncall npm run build\r\necho Actualizacion completada con exito.\r\npause`
         : `@echo off\r\ntitle Sistema POS\r\ncolor 0B\r\ncd /d "%~dp0.."\r\nstart "" cmd /c "timeout /t 3 >nul && start http://localhost:3000"\r\nnpm run dev`;
 
     if (navigator?.clipboard) {

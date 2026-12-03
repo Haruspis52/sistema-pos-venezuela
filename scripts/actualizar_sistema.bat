@@ -34,7 +34,9 @@ echo [OK] Archivos de codigo actualizados.
 echo.
 
 echo [3/4] Verificando dependencias de Node.js...
-call npm install --no-audit --no-fund
+set "NODE_ENV="
+call npm install --include=dev --no-audit --no-fund
+if errorlevel 1 goto :BUILD_FAILED
 echo [OK] Dependencias al dia.
 echo.
 
