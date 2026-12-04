@@ -8,6 +8,8 @@ import {
   saveStoredNegocioConfig,
   verifyAdminPin,
   resetEntireApplication,
+  clearDiskSnapshotOnServer,
+  flushDiskSnapshotNow,
   getRemoteLicense,
   prepararSistemaParaNuevoCliente,
 } from "../mockDb";
@@ -99,6 +101,7 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
       setTimeout(() => {
         saveStoredNegocioConfig(config);
         prepararSistemaParaNuevoCliente("LIMPIO", config.rubro || "bodega", config);
+        flushDiskSnapshotNow();
         window.location.reload();
       }, 900);
       return;
@@ -106,8 +109,9 @@ export const ClientConfigModal: React.FC<ClientConfigModalProps> = ({
 
     showToast("🧹 Limpiando aplicación y restableciendo datos a estado de fábrica...");
 
-    setTimeout(() => {
+    setTimeout(async () => {
       resetEntireApplication();
+      await clearDiskSnapshotOnServer();
       window.location.reload();
     }, 1200);
   };

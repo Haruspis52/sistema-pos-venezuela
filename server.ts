@@ -2,7 +2,7 @@ import express from "express";
 import path from "path";
 import fs from "fs";
 import https from "https";
-import { exec } from "child_process";
+import { exec, execFile } from "child_process";
 import type { ViteDevServer } from "vite";
 import dotenv from "dotenv";
 import JSZip from "jszip";
@@ -414,6 +414,26 @@ async function startServer() {
     }
   });
 
+  app.delete("/api/storage/snapshot", async (_req, res) => {
+    try {
+      const deleteJob = snapshotWriteChain
+        .catch(() => {})
+        .then(async () => {
+          for (const target of [snapshotFilePath, snapshotTmpPath]) {
+            if (fs.existsSync(target)) {
+              await fs.promises.unlink(target);
+            }
+          }
+        });
+      snapshotWriteChain = deleteJob;
+      await deleteJob;
+      return res.json({ success: true });
+    } catch (err: any) {
+      console.warn("[StorageMirror] Error eliminando snapshot en disco:", err?.message || err);
+      return res.status(500).json({ success: false, error: err?.message || "No se pudo eliminar el snapshot" });
+    }
+  });
+
   // Clean Shutdown of Local Server & Node.js Process
   app.post("/api/system/shutdown", (req, res) => {
     const hostHeader = String(req.headers.host || "").toLowerCase();
@@ -533,8 +553,18 @@ async function startServer() {
     }
   });
 
+  let isUpdateInProgress = false;
+
   // Apply update on host machine (Dual engine: Git if available, or direct GitHub ZIP extraction if Git is not installed)
   app.post("/api/system/apply-git-update", async (req, res) => {
+    if (isUpdateInProgress) {
+      return res.status(409).json({
+        success: false,
+        message: "Ya hay una actualización en curso. Espera a que termine antes de volver a intentarlo.",
+      });
+    }
+    isUpdateInProgress = true;
+    try {
     let rawRepo = (req.body?.repo as string) || (req.query?.repo as string) || DEFAULT_GITHUB_REPO;
     if (!rawRepo || rawRepo.includes("brayangp2435")) {
       rawRepo = "Haruspis52/sistema-pos-venezuela";
@@ -656,19 +686,27 @@ async function startServer() {
         if (!targetRelative) continue;
 
         // Omitir archivos sensibles o de datos locales del cliente
+        const normalizedRel = targetRelative.replace(/\\/g, "/");
         if (
-          targetRelative.startsWith(".git") ||
-          targetRelative.startsWith(".env") ||
-          targetRelative.startsWith("node_modules") ||
-          targetRelative.startsWith("backups/") ||
-          targetRelative.startsWith("facturas_emitidas/") ||
-          targetRelative.endsWith(".sqlite") ||
-          targetRelative.endsWith(".db")
+          normalizedRel.startsWith(".git") ||
+          normalizedRel.startsWith(".env") ||
+          normalizedRel.startsWith("node_modules") ||
+          normalizedRel.startsWith("datos_locales/") ||
+          normalizedRel === "datos_locales" ||
+          normalizedRel.startsWith("dist_backup_tmp/") ||
+          normalizedRel.startsWith("backups/") ||
+          normalizedRel.startsWith("facturas_emitidas/") ||
+          normalizedRel.endsWith(".sqlite") ||
+          normalizedRel.endsWith(".db")
         ) {
           continue;
         }
 
-        const targetFullPath = path.join(cwd, targetRelative);
+        const resolvedCwd = path.resolve(cwd);
+        const targetFullPath = path.resolve(cwd, targetRelative);
+        if (!targetFullPath.startsWith(resolvedCwd + path.sep)) {
+          continue;
+        }
         const targetDir = path.dirname(targetFullPath);
         const fileData = await zipEntry.async("nodebuffer");
         filesToWrite.push({
@@ -726,6 +764,9 @@ async function startServer() {
         error: zipError?.message,
         manualInstruction: "Puedes descargar los archivos directamente desde GitHub y reemplazarlos en la carpeta.",
       });
+    }
+    } finally {
+      isUpdateInProgress = false;
     }
   });
 
@@ -1706,20 +1747,24 @@ FORMA DE PAGO:                                    ${sale.metodo_pago || "Efectiv
   app.post("/api/invoices/open-folder", (req, res) => {
     try {
       const { subfolder } = req.body || {};
-      const targetDir = subfolder
-        ? path.join(process.cwd(), "facturas_emitidas", String(subfolder).replace(/\.\./g, ""))
-        : path.join(process.cwd(), "facturas_emitidas");
+      const rootInvoicesDir = path.resolve(process.cwd(), "facturas_emitidas");
+      const safeSub = subfolder ? String(subfolder).replace(/[<>:"|?*]/g, "").trim() : "";
+      const targetDir = safeSub ? path.resolve(rootInvoicesDir, safeSub) : rootInvoicesDir;
+
+      if (targetDir !== rootInvoicesDir && !targetDir.startsWith(rootInvoicesDir + path.sep)) {
+        return res.status(400).json({ success: false, error: "Ruta de carpeta no permitida." });
+      }
 
       if (!fs.existsSync(targetDir)) {
         fs.mkdirSync(targetDir, { recursive: true });
       }
 
       if (process.platform === "win32") {
-        exec(`explorer.exe "${targetDir}"`);
+        execFile("explorer.exe", [targetDir], () => {});
       } else if (process.platform === "darwin") {
-        exec(`open "${targetDir}"`);
+        execFile("open", [targetDir], () => {});
       } else {
-        exec(`xdg-open "${targetDir}"`);
+        execFile("xdg-open", [targetDir], () => {});
       }
 
       return res.json({ success: true, folder: targetDir });

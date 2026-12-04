@@ -36,6 +36,8 @@ describe("Integridad del Servidor de Producción y Actualizador (Regresión 'Not
 
     expect(updateBat).toContain('set "NODE_ENV="');
     expect(updateBat).toContain("npm install --include=dev");
+    expect(updateBat).toContain("descargar_actualizacion.cjs");
+    expect(fs.existsSync(path.join(ROOT_DIR, "scripts", "descargar_actualizacion.cjs"))).toBe(true);
     expect(startBat).toContain('if not exist "dist\\index.html"');
     expect(startBat).toContain('if not exist "dist\\assets"');
     expect(startBat).toContain("wait_and_open_browser.cjs");
@@ -43,7 +45,7 @@ describe("Integridad del Servidor de Producción y Actualizador (Regresión 'Not
     expect(fs.existsSync(path.join(ROOT_DIR, "scripts", "wait_and_open_browser.cjs"))).toBe(true);
   });
 
-  it("INICIAR_EN_SEGUNDO_PLANO.vbs espera activamente a /api/health y lanza node.exe sin comillas anidadas en cmd /c", () => {
+  it("INICIAR_EN_SEGUNDO_PLANO.vbs delega en el lanzador puro Node.js (scripts/iniciar_silencioso.cjs) sin WinHTTP ni netstat", () => {
     const vbsSource = fs.readFileSync(
       path.join(ROOT_DIR, "INICIAR_EN_SEGUNDO_PLANO.vbs"),
       "utf-8"
@@ -53,12 +55,17 @@ describe("Integridad del Servidor de Producción y Actualizador (Regresión 'Not
       .filter((line) => !line.trim().startsWith("'"))
       .join("\n");
 
-    expect(vbsCodeOnly).toContain("http://127.0.0.1:3000/api/health");
-    expect(vbsCodeOnly).toContain("IsServerReady");
-    expect(vbsCodeOnly).toContain('ProcEnv("NODE_ENV") = "production"');
+    const silentLauncherPath = path.join(ROOT_DIR, "scripts", "iniciar_silencioso.cjs");
+    expect(fs.existsSync(silentLauncherPath)).toBe(true);
+    const launcherSource = fs.readFileSync(silentLauncherPath, "utf-8");
+
+    expect(vbsCodeOnly).toContain("scripts\\iniciar_silencioso.cjs");
+    expect(vbsCodeOnly).not.toContain("ServerXMLHTTP");
     expect(vbsCodeOnly).not.toContain("findstr :3000");
     expect(vbsCodeOnly).not.toContain("netstat -ano");
     expect(vbsCodeOnly).not.toContain("cmd /c cd /d");
+    expect(launcherSource).toContain("/api/health");
+    expect(launcherSource).toContain("server_startup.log");
   });
 
   it("desactiva Vite HMR en server.ts y evita el bucle de recarga automática en index.html", () => {
@@ -69,6 +76,20 @@ describe("Integridad del Servidor de Producción y Actualizador (Regresión 'Not
     expect(serverSource).toContain("watch: null");
     expect(indexHtml).not.toContain("mountWatchdog");
     expect(indexHtml).toContain("pos_preload_retried");
+  });
+
+  it("protege datos_locales en .gitignore y actualizador ZIP, evita actualizaciones concurrentes y soporta borrado real en reset de fábrica", () => {
+    const serverSource = fs.readFileSync(path.join(ROOT_DIR, "server.ts"), "utf-8");
+    const gitignore = fs.readFileSync(path.join(ROOT_DIR, ".gitignore"), "utf-8");
+    const installBat = fs.readFileSync(path.join(ROOT_DIR, "INSTALAR_CLIENTE_NODEJS.bat"), "utf-8");
+
+    expect(gitignore).toContain("datos_locales/");
+    expect(gitignore).toContain("facturas_emitidas/");
+    expect(serverSource).toContain('normalizedRel.startsWith("datos_locales/")');
+    expect(serverSource).toContain("isUpdateInProgress");
+    expect(serverSource).toContain('app.delete("/api/storage/snapshot"');
+    expect(serverSource).toContain('execFile("explorer.exe"');
+    expect(installBat).toContain("npm install --include=dev");
   });
 
   it("si existe compilación en dist/, contiene index.html válido y server.cjs", () => {

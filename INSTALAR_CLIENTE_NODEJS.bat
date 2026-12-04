@@ -31,7 +31,8 @@ REM 2. Instalar dependencias del proyecto via npm
 echo [2/5] Instalando librerias y dependencias del sistema...
 echo       Esto puede tardar 1 a 2 minutos dependiendo de su conexion...
 echo.
-call npm install
+set "NODE_ENV="
+call npm install --include=dev --no-audit --no-fund
 if errorlevel 1 goto :NPM_FAILED
 echo.
 echo [OK] Dependencias instaladas correctamente.
@@ -75,7 +76,7 @@ set "SCRIPT_DIR=%~dp0"
 set "VBS_TARGET=%~dp0INICIAR_EN_SEGUNDO_PLANO.vbs"
 set "ICON_PATH=%~dp0public\favicon.ico"
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $desktop = [Environment]::GetFolderPath('Desktop'); $s = $ws.CreateShortcut((Join-Path $desktop 'FaradayPOS Venezuela.lnk')); $s.TargetPath = $env:VBS_TARGET; $s.WorkingDirectory = $env:SCRIPT_DIR; $s.IconLocation = ($env:ICON_PATH + ',0'); $s.Description = 'FaradayPOS Venezuela - Sistema POS e Inventario'; $s.Save()"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $desktop = [Environment]::GetFolderPath('Desktop'); $s = $ws.CreateShortcut((Join-Path $desktop 'FaradayPOS Venezuela.lnk')); $s.TargetPath = (Join-Path $env:SystemRoot 'System32\wscript.exe'); $s.Arguments = ([char]34 + $env:VBS_TARGET + [char]34); $s.WorkingDirectory = $env:SCRIPT_DIR; $s.IconLocation = ($env:ICON_PATH + ',0'); $s.Description = 'FaradayPOS Venezuela - Sistema POS e Inventario'; $s.Save()"
 if errorlevel 1 goto :SHORTCUT_WARN
 echo [OK] Acceso directo "FaradayPOS Venezuela" creado en el Escritorio con su icono oficial.
 goto :FINISH

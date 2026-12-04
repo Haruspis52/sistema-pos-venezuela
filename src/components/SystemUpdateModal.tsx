@@ -116,8 +116,8 @@ export const SystemUpdateModal: React.FC<SystemUpdateModalProps> = ({
         if (readyRes.ok) {
           const readyData = await readyRes.json();
           if (readyData && readyData.ready) {
-            // Pre-calentar también la petición HTTP del módulo raíz en el navegador sin usar caché
-            await fetch(`/src/main.tsx?t=${Date.now()}`, { cache: "no-store" }).catch(() => {});
+            // Pre-calentar la página raíz sin caché (funciona tanto en producción dist/ como en modo dev)
+            await fetch(`/?t=${Date.now()}`, { cache: "no-store" }).catch(() => {});
             break;
           }
         }

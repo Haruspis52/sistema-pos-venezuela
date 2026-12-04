@@ -2004,11 +2004,34 @@ export function verifyAdminPin(enteredPin: string): boolean {
   return !!admin;
 }
 
+export async function clearDiskSnapshotOnServer(): Promise<void> {
+  if (typeof window === "undefined" || typeof fetch !== "function") return;
+  try {
+    await fetch("/api/storage/snapshot", { method: "DELETE", keepalive: true });
+  } catch {}
+}
+
+export function flushDiskSnapshotNow(): void {
+  flushDiskMirrorNow(true);
+}
+
 export function resetEntireApplication(): void {
   try {
+    if (diskMirrorSyncTimer) {
+      clearTimeout(diskMirrorSyncTimer);
+      diskMirrorSyncTimer = null;
+    }
+    if (storageFlushTimer) {
+      clearTimeout(storageFlushTimer);
+      storageFlushTimer = null;
+    }
+    lastMirroredPayloadStr = "";
     clearMemoryStorageCache();
     localStorage.clear();
     sessionStorage.clear();
+    if (typeof window !== "undefined" && typeof fetch === "function") {
+      fetch("/api/storage/snapshot", { method: "DELETE", keepalive: true }).catch(() => {});
+    }
   } catch (e) {
     console.error("Error resetting application storage:", e);
   }
