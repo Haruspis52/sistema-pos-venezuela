@@ -16,6 +16,8 @@ import {
   RefreshCw,
   AlertCircle,
   Download,
+  Clock,
+  WifiOff,
 } from "lucide-react";
 import {
   RemoteClientLicense,
@@ -79,6 +81,11 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
   }, []);
 
   const cfg = liveCfg;
+  const isClockTampered = Boolean(checkResult.clockTampered);
+  const isOfflineExpired = Boolean(
+    checkResult.offlineExpired || checkResult.status === "DESCONECTADO_GRACIA"
+  );
+  const isTechnicalLock = isClockTampered || isOfflineExpired;
   const isSuspended = license.estado_remoto === "SUSPENDIDO";
   const cuotaUsd = getEffectiveMonthlyFeeUsd(license, cfg);
   const cuotaVes = cuotaUsd * bcvRate;
@@ -269,7 +276,11 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
         <div className="bg-gradient-to-r from-rose-950 via-rose-900 to-rose-950 p-6 border-b border-rose-800/80 text-white relative shrink-0">
           <div className="flex items-center gap-4">
             <div className="w-14 h-14 rounded-2xl bg-rose-600/30 border-2 border-rose-500/80 flex items-center justify-center text-rose-300 shadow-xl shrink-0">
-              {isSuspended ? (
+              {isClockTampered ? (
+                <Clock className="w-8 h-8 text-amber-300" />
+              ) : isOfflineExpired ? (
+                <WifiOff className="w-8 h-8 text-amber-300" />
+              ) : isSuspended ? (
                 <ShieldAlert className="w-8 h-8 text-rose-400 animate-pulse" />
               ) : (
                 <AlertOctagon className="w-8 h-8 text-rose-400 animate-bounce" />
@@ -277,15 +288,25 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
             </div>
             <div>
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="px-2.5 py-0.5 rounded-full bg-rose-500 text-slate-950 font-black text-xs uppercase tracking-wider font-mono">
-                  {isSuspended ? "SUSPENSIÓN ADMINISTRATIVA" : "MENSUALIDAD VENCIDA"}
+                <span className="px-2.5 py-0.5 rounded bg-rose-500 text-slate-950 font-black text-xs uppercase tracking-wider font-mono">
+                  {isClockTampered
+                    ? "RELOJ DEL SISTEMA ALTERADO"
+                    : isOfflineExpired
+                    ? "CONEXIÓN REQUERIDA"
+                    : isSuspended
+                    ? "SUSPENSIÓN ADMINISTRATIVA"
+                    : "MENSUALIDAD VENCIDA"}
                 </span>
                 <span className="text-xs font-mono text-rose-200">
                   ID: <strong>{license.cliente_id}</strong>
                 </span>
               </div>
               <h2 className="text-xl font-bold text-white mt-1 tracking-tight">
-                Acceso al Sistema Temporalmente Inhabilitado
+                {isClockTampered
+                  ? "Fecha u Hora de la Computadora Desfasada"
+                  : isOfflineExpired
+                  ? "Validación de Licencia en Internet Requerida"
+                  : "Acceso al Sistema Temporalmente Inhabilitado"}
               </h2>
               <p className="text-xs text-rose-200/90 mt-0.5">
                 {license.nombre_negocio} ({license.rif_cedula})
@@ -296,6 +317,38 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
 
         {/* Cuerpo Principal del Bloqueo */}
         <div className="p-6 space-y-5 bg-[#141620]">
+          {isTechnicalLock ? (
+            <div className="bg-[#1b1e2c] border border-amber-500/50 rounded-2xl p-5 space-y-3">
+              <div className="flex items-start gap-3">
+                {isClockTampered ? (
+                  <Clock className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                ) : (
+                  <WifiOff className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+                )}
+                <div className="space-y-1.5">
+                  <h3 className="text-sm font-bold text-white">
+                    {isClockTampered
+                      ? "Se detectó que el reloj de Windows fue retrasado"
+                      : `Han pasado ${checkResult.daysOffline ?? 0} días sin conexión a internet (máximo offline: ${checkResult.maxOfflineDays ?? 7} días)`}
+                  </h3>
+                  <p className="text-xs text-slate-300 leading-relaxed">
+                    {checkResult.mensajeAlerta}
+                  </p>
+                </div>
+              </div>
+              <div className="bg-[#11131d] border border-slate-700/80 rounded-xl p-3.5 text-xs text-slate-300 space-y-1.5">
+                <p className="font-bold text-amber-300">Cómo desbloquear en segundos (sin pagar extra):</p>
+                <ol className="list-decimal list-inside space-y-1 text-[11px] text-slate-300">
+                  {isClockTampered && (
+                    <li>Abre la configuración de Fecha y Hora de Windows y activa <strong>"Ajustar hora automáticamente"</strong>.</li>
+                  )}
+                  <li>Conecta brevemente esta computadora a internet (Wi-Fi o datos móviles).</li>
+                  <li>Presiona el botón azul <strong>"Reintentar Verificación Ahora"</strong> aquí abajo.</li>
+                </ol>
+              </div>
+            </div>
+          ) : (
+          <>
           {/* Tarjeta de Resumen de la Deuda */}
           <div className="bg-[#1b1e2c] border border-slate-700/80 rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-4">
             <div className="space-y-1 text-center sm:text-left">
@@ -422,6 +475,8 @@ export const LicenseLockScreen: React.FC<LicenseLockScreenProps> = ({
               </div>
             </div>
           </div>
+          </>
+          )}
 
           {/* Mensaje Informativo de Seguridad */}
           <div className="bg-amber-950/30 border border-amber-500/30 rounded-2xl p-3.5 text-xs text-amber-200/90 leading-relaxed flex items-start gap-3">

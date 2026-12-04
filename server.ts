@@ -538,6 +538,46 @@ async function startServer() {
     }
   });
 
+  // Consulta ligera de hora UTC confiable desde servidores públicos (encabezado HTTP Date)
+  // Permite detectar manipulación del reloj de Windows incluso durante la verificación online
+  app.get("/api/license/network-time", async (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const trustedTimeSources = [
+      "https://www.google.com/generate_204",
+      "https://firestore.googleapis.com/",
+      "https://1.1.1.1/cdn-cgi/trace",
+    ];
+
+    for (const sourceUrl of trustedTimeSources) {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 3000);
+        const upstream = await fetch(sourceUrl, {
+          method: "HEAD",
+          signal: controller.signal,
+          redirect: "manual",
+        });
+        clearTimeout(timer);
+
+        const dateHeader = upstream.headers.get("date");
+        if (dateHeader) {
+          const utcMs = Date.parse(dateHeader);
+          if (Number.isFinite(utcMs) && utcMs > Date.UTC(2025, 0, 1)) {
+            return res.json({
+              ok: true,
+              utcMs,
+              iso: new Date(utcMs).toISOString(),
+            });
+          }
+        }
+      } catch {
+        // Probar la siguiente fuente confiable
+      }
+    }
+
+    return res.json({ ok: false });
+  });
+
   // Clean Shutdown of Local Server & Node.js Process
   app.post("/api/system/shutdown", (req, res) => {
     const hostHeader = String(req.headers.host || "").toLowerCase();

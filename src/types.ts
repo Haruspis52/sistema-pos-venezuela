@@ -358,6 +358,14 @@ export interface GlobalBillingConfig {
   actualizado_en?: string;
 }
 
+export interface LicenseClockGuard {
+  maxObservedUtcMs: number;
+  lastCloudSyncUtcMs: number;
+  lastTrustedServerUtcMs?: number;
+  rollbackDetectedAt?: string;
+  rollbackDeltaHours?: number;
+}
+
 export interface LicenseCheckResult {
   permitirAcceso: boolean;
   status: LicenseStatus;
@@ -369,6 +377,10 @@ export interface LicenseCheckResult {
   edicion: ContractedEdition;
   cuotaMensual: number;
   telefonoSoporte: string;
+  clockTampered?: boolean;
+  offlineExpired?: boolean;
+  daysOffline?: number;
+  maxOfflineDays?: number;
 }
 
 // ============================================================================

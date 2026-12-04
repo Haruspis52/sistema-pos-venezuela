@@ -53,6 +53,10 @@
           "enum": ["ACTIVO", "RENOVAR", "SUSPENDIDO"],
           "description": "Remote subscription status: ACTIVO (valid), RENOVAR (one-time +1 month renewal trigger), or SUSPENDIDO (locked)"
         },
+        "dias_gracia_offline_max": {
+          "type": "number",
+          "description": "Maximum allowed offline days before cloud revalidation is required (1..30, default 7)"
+        },
         "ultimo_contacto": {
           "type": "string",
           "maxLength": 64,

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, Suspense } from "react";
+import React, { useState, useEffect, useRef, useCallback, useMemo, Suspense } from "react";
 import { Header } from "./components/Header";
 import { ModuleErrorBoundary } from "./components/ModuleErrorBoundary";
 
@@ -86,12 +86,15 @@ import {
   startSqliteLiveSync,
   getStoredGlobalBillingConfig,
   getEffectiveMonthlyFeeUsd,
+  touchLicenseClockGuard,
+  recordVerifiedCloudLicenseSync,
 } from "./mockDb";
 import { testFirestoreConnection } from "./firebase";
 import {
   fetchRemoteLicenseFromFirestore,
   fetchGlobalBillingConfigFromFirestore,
   saveLicenseToFirestore,
+  fetchTrustedNetworkTimeMs,
 } from "./services/licenseService";
 import { APP_VERSION } from "./version";
 import { saveInvoiceLocally } from "./services/invoiceStorageService";
@@ -563,8 +566,14 @@ export function App() {
     showToast("✅ Términos y Condiciones aceptados formalmente.");
   };
 
-  // Dynamic Check of License
-  const licenseCheck: LicenseCheckResult = checkClientLicenseStatus(clientLicense);
+  // Tick reactivo para re-evaluar reloj del sistema y límite offline sin reiniciar el programa
+  const [clockCheckTick, setClockCheckTick] = useState<number>(0);
+
+  // Dynamic Check of License (incluye detección anti-retroceso de reloj y límite real offline)
+  const licenseCheck: LicenseCheckResult = useMemo(
+    () => checkClientLicenseStatus(clientLicense),
+    [clientLicense, clockCheckTick]
+  );
 
   const handleSelectUser = (user: SystemUser) => {
     setCurrentUser(user);
@@ -626,33 +635,49 @@ export function App() {
   };
 
   const handleRetryVerification = async (): Promise<{ success: boolean; message: string }> => {
+    // 0. Consultar hora UTC confiable de internet para validar que el reloj de Windows no esté atrasado
+    const [trustedUtcMs, globalCfgRes] = await Promise.all([
+      fetchTrustedNetworkTimeMs(),
+      fetchGlobalBillingConfigFromFirestore(),
+    ]);
+    const latestGlobalCfg = globalCfgRes.config;
+    if (globalCfgRes.found) {
+      setGlobalBillingConfig(latestGlobalCfg);
+    }
+
     // 1. Prioridad: Consulta instantánea a Firebase Firestore (< 50ms)
     try {
-      const [globalCfgRes, fsResult] = await Promise.all([
-        fetchGlobalBillingConfigFromFirestore(),
-        fetchRemoteLicenseFromFirestore(clientLicense.cliente_id),
-      ]);
-      const latestGlobalCfg = globalCfgRes.config;
-      if (globalCfgRes.found) {
-        setGlobalBillingConfig(latestGlobalCfg);
-      }
+      const fsResult = await fetchRemoteLicenseFromFirestore(
+        clientLicense.cliente_id,
+        trustedUtcMs
+      );
 
       if (fsResult.success && fsResult.found && fsResult.license) {
+        const syncMeta = recordVerifiedCloudLicenseSync(trustedUtcMs);
+        setClockCheckTick((t) => t + 1);
+
         const fsLic = fsResult.license;
         const isActivo = fsLic.estado_remoto === "ACTIVO";
         const newExpDate = fsLic.fecha_vencimiento_actual;
-        const now = new Date();
         const exp = parseFlexibleDate(newExpDate);
-        const isExpired = !exp || exp.getTime() - now.getTime() < 0;
+        const isExpired = !exp || exp.getTime() - syncMeta.effectiveUtcMs < 0;
 
         const updated: RemoteClientLicense = {
           ...clientLicense,
           ...fsLic,
           cuota_mensual_usd: getEffectiveMonthlyFeeUsd(fsLic, latestGlobalCfg),
-          ultimo_contacto_servidor: new Date().toISOString(),
+          ultimo_contacto_servidor: new Date(syncMeta.effectiveUtcMs).toISOString(),
         };
 
         handleUpdateLicenseState(updated);
+
+        if (syncMeta.serverClockMismatch) {
+          return {
+            success: false,
+            message:
+              "La fecha u hora de Windows sigue atrasada respecto a la hora real de internet. Active 'Ajustar hora automáticamente' en Windows y presione Reintentar Verificación.",
+          };
+        }
 
         if (isActivo && !isExpired) {
           if (fsResult.autoRenewed) {
@@ -694,12 +719,13 @@ export function App() {
       if (res.ok) {
         const data = await res.json();
         if (data.found) {
+          const syncMeta = recordVerifiedCloudLicenseSync(trustedUtcMs);
+          setClockCheckTick((t) => t + 1);
+
           const isActivo = data.estado === "ACTIVO";
           const newExpDate = data.fechaVencimiento || clientLicense.fecha_vencimiento_actual;
-
-          const now = new Date();
           const exp = parseFlexibleDate(newExpDate);
-          const isExpired = !exp || exp.getTime() - now.getTime() < 0;
+          const isExpired = !exp || exp.getTime() - syncMeta.effectiveUtcMs < 0;
 
           const updated: RemoteClientLicense = {
             ...clientLicense,
@@ -708,13 +734,21 @@ export function App() {
             nombre_negocio: data.nombreNegocio || clientLicense.nombre_negocio,
             cuota_mensual_usd: data.cuotaUsd || clientLicense.cuota_mensual_usd,
             motivo_bloqueo: data.motivo || "",
-            ultimo_contacto_servidor: new Date().toISOString(),
+            ultimo_contacto_servidor: new Date(syncMeta.effectiveUtcMs).toISOString(),
           };
 
           setClientLicense(updated);
           saveRemoteLicense(updated);
           // Auto-migrar a Firebase Firestore
           saveLicenseToFirestore(updated).catch(() => {});
+
+          if (syncMeta.serverClockMismatch) {
+            return {
+              success: false,
+              message:
+                "La fecha u hora de Windows sigue atrasada respecto a la hora real de internet. Corrija el reloj del sistema y vuelva a intentar.",
+            };
+          }
 
           if (isActivo && !isExpired) {
             showToast(`¡Pago verificado! Sistema reactivado para ${updated.nombre_negocio}.`);
@@ -725,7 +759,7 @@ export function App() {
           } else if (data.estado === "SUSPENDIDO") {
             return {
               success: false,
-              message: `El cliente ${data.clienteId} continúa en estado SUSPENDIDO. Si ya hizo el pago envié el comprobante.`,
+              message: `El cliente ${data.clienteId} continúa en estado SUSPENDIDO. Si ya hizo el pago envíe el comprobante.`,
             };
           } else if (isExpired) {
             return {
@@ -739,13 +773,31 @@ export function App() {
       console.warn("Fallo al verificar con Google Sheets:", err);
     }
 
-    // Fallback: verificar estado local
+    // Fallback: verificar estado local tras actualizar guardia de reloj
+    touchLicenseClockGuard();
+    setClockCheckTick((t) => t + 1);
     const reloaded = getRemoteLicense();
     const check = checkClientLicenseStatus(reloaded);
     if (!check.bloqueante) {
       setClientLicense(reloaded);
       showToast("¡Licencia validada exitosamente!");
       return { success: true, message: "¡Sistema validado y reactivado!" };
+    }
+
+    if (check.clockTampered) {
+      return {
+        success: false,
+        message:
+          "El reloj de esta computadora sigue retrasado. Corrija la fecha y hora de Windows con conexión a internet y vuelva a verificar.",
+      };
+    }
+
+    if (check.offlineExpired) {
+      return {
+        success: false,
+        message:
+          "No se pudo conectar con internet para revalidar la licencia. Verifique su conexión a internet y vuelva a presionar Reintentar.",
+      };
     }
 
     return {
@@ -798,13 +850,20 @@ export function App() {
     // Obtener cotización oficial en vivo de inmediato
     fetchLiveBcvRate(false);
 
+    // Registrar marca de reloj monotónica inicial (detecta retroceso del reloj de Windows)
+    touchLicenseClockGuard();
+    setClockCheckTick((t) => t + 1);
+
     // Sincronización automática de configuración global y licencia con Firebase Firestore al iniciar
     const silentSyncLicense = async () => {
       try {
         const storedLic = getRemoteLicense();
 
-        // 0. Descargar tarifas y datos de cobro universales desde Firebase (config/global)
-        const globalCfgRes = await fetchGlobalBillingConfigFromFirestore();
+        // 0. Consultar hora real de internet y tarifas universales desde Firebase en paralelo
+        const [trustedUtcMs, globalCfgRes] = await Promise.all([
+          fetchTrustedNetworkTimeMs(),
+          fetchGlobalBillingConfigFromFirestore(),
+        ]);
         const latestGlobalCfg = globalCfgRes.config;
         if (globalCfgRes.found) {
           setGlobalBillingConfig(latestGlobalCfg);
@@ -812,8 +871,11 @@ export function App() {
 
         // 1. Prioridad absoluta: Consultar Firebase Firestore en tiempo real
         if (storedLic.cliente_id) {
-          const fsRes = await fetchRemoteLicenseFromFirestore(storedLic.cliente_id);
+          const fsRes = await fetchRemoteLicenseFromFirestore(storedLic.cliente_id, trustedUtcMs);
           if (fsRes.success && fsRes.found && fsRes.license) {
+            const syncMeta = recordVerifiedCloudLicenseSync(trustedUtcMs);
+            setClockCheckTick((t) => t + 1);
+
             const fsLic = fsRes.license;
             const contracted = parseContractedEdition(fsLic.edicion_contratada);
             const updated: RemoteClientLicense = {
@@ -827,7 +889,7 @@ export function App() {
                 },
                 latestGlobalCfg
               ),
-              ultimo_contacto_servidor: new Date().toISOString(),
+              ultimo_contacto_servidor: new Date(syncMeta.effectiveUtcMs).toISOString(),
             };
             setClientLicense(updated);
             saveRemoteLicense(updated);
@@ -855,6 +917,9 @@ export function App() {
         if (res.ok) {
           const data = await res.json();
           if (data.found) {
+            const syncMeta = recordVerifiedCloudLicenseSync(trustedUtcMs);
+            setClockCheckTick((t) => t + 1);
+
             const contracted = parseContractedEdition(data.edicion || storedLic.edicion_contratada);
             const updated: RemoteClientLicense = {
               ...storedLic,
@@ -864,7 +929,7 @@ export function App() {
               cuota_mensual_usd: data.cuotaUsd || storedLic.cuota_mensual_usd,
               edicion_contratada: contracted,
               motivo_bloqueo: data.motivo || "",
-              ultimo_contacto_servidor: new Date().toISOString(),
+              ultimo_contacto_servidor: new Date(syncMeta.effectiveUtcMs).toISOString(),
             };
             setClientLicense(updated);
             saveRemoteLicense(updated);
@@ -892,6 +957,8 @@ export function App() {
     restoreFromDiskSnapshotIfNeeded().then((restored) => {
       if (restored) {
         handleRestoreComplete();
+        touchLicenseClockGuard();
+        setClockCheckTick((t) => t + 1);
         const { edition: restoredEdition } = getStoredAppEdition();
         setAppEdition(restoredEdition);
         setActiveCtkTab(restoredEdition === "bodega" ? "bodega" : "pos");
@@ -903,9 +970,24 @@ export function App() {
     // Sincronización en vivo entre múltiples cajas / PCs en la misma red local (LAN) vía SQLite
     const stopSqliteLiveSync = startSqliteLiveSync(8000);
 
+    // Monitoreo periódico del reloj local y límite offline (cada 15 min y al volver a la pestaña)
+    const clockGuardInterval = setInterval(() => {
+      touchLicenseClockGuard();
+      setClockCheckTick((t) => t + 1);
+    }, 15 * 60 * 1000);
+
+    const handleVisibilityClockCheck = () => {
+      if (document.visibilityState === "visible") {
+        touchLicenseClockGuard();
+        setClockCheckTick((t) => t + 1);
+      }
+    };
+
     // Sincronización en vivo entre múltiples ventanas/pestañas abiertas en la misma PC
     const handleExternalStorageSync = () => {
       handleRestoreComplete();
+      touchLicenseClockGuard();
+      setClockCheckTick((t) => t + 1);
     };
 
     const handleOnlineReconnect = () => {
@@ -913,10 +995,13 @@ export function App() {
     };
     window.addEventListener("online", handleOnlineReconnect);
     window.addEventListener("faraday:storage-external-sync", handleExternalStorageSync);
+    document.addEventListener("visibilitychange", handleVisibilityClockCheck);
     return () => {
+      clearInterval(clockGuardInterval);
       stopSqliteLiveSync();
       window.removeEventListener("online", handleOnlineReconnect);
       window.removeEventListener("faraday:storage-external-sync", handleExternalStorageSync);
+      document.removeEventListener("visibilitychange", handleVisibilityClockCheck);
     };
   }, []);
 

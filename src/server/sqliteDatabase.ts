@@ -54,6 +54,7 @@ export const ALLOWED_POS_KV_KEYS = new Set<string>([
   "sqlite_clientes_directorio_v1",
   "sqlite_emisor_fiscal_v1",
   "pos_global_billing_config_v1",
+  "sqlite_license_clock_guard_v1",
 ]);
 
 const SCHEMA_SQL = `

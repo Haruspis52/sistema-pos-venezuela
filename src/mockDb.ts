@@ -8,6 +8,7 @@ import {
   CierreCajaRecord,
   RemoteClientLicense,
   LicenseCheckResult,
+  LicenseClockGuard,
   GlobalBillingConfig,
   PosOperationalMode,
   SystemUser,
@@ -32,6 +33,10 @@ const STORAGE_KEY_REMOTE_LICENSE = "sqlite_subscription_license_v1";
 const STORAGE_KEY_POS_OPERATIONAL_MODE = "sqlite_pos_operational_mode_v1";
 const STORAGE_KEY_USERS = "sqlite_pos_users_v1";
 const STORAGE_KEY_CURRENT_USER = "sqlite_pos_current_user_v1";
+export const STORAGE_KEY_CLOCK_GUARD = "sqlite_license_clock_guard_v1";
+export const DEFAULT_OFFLINE_GRACE_DAYS = 7;
+export const CLOCK_ROLLBACK_TOLERANCE_MS = 2 * 60 * 60 * 1000; // 2 horas (absorbe NTP / zona horaria)
+export const SERVER_CLOCK_DRIFT_TOLERANCE_MS = 12 * 60 * 60 * 1000; // 12 horas máx. de desfase contra hora real de internet
 
 export const INITIAL_USERS: SystemUser[] = [
   {
@@ -170,7 +175,7 @@ export const DEFAULT_REMOTE_LICENSE: RemoteClientLicense = {
   fecha_instalacion: "2026-01-01",
   fecha_vencimiento_actual: getDefault30DaysExpiry(), // Ciclo mensual estándar de 30 días
   estado_remoto: "ACTIVO",
-  dias_gracia_offline_max: 30,
+  dias_gracia_offline_max: DEFAULT_OFFLINE_GRACE_DAYS,
   ultimo_contacto_servidor: new Date().toISOString(),
   version_instalada: APP_VERSION,
   motivo_bloqueo: "",
@@ -631,6 +636,7 @@ const MIRRORED_STORAGE_KEYS = [
   "sqlite_clientes_directorio_v1",
   "sqlite_emisor_fiscal_v1",
   STORAGE_KEY_GLOBAL_BILLING_CONFIG,
+  STORAGE_KEY_CLOCK_GUARD,
 ];
 
 const MIRRORED_KEYS_SET = new Set<string>(MIRRORED_STORAGE_KEYS);
@@ -1962,11 +1968,192 @@ export function saveStoredInitialSetupDone(done: boolean): void {
   }
 }
 
+export function getLicenseClockGuard(): LicenseClockGuard | null {
+  try {
+    if (typeof localStorage === "undefined") return null;
+    const raw = localStorage.getItem(STORAGE_KEY_CLOCK_GUARD);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LicenseClockGuard>;
+    if (!parsed || typeof parsed !== "object") return null;
+    const maxObservedUtcMs = Number(parsed.maxObservedUtcMs);
+    const lastCloudSyncUtcMs = Number(parsed.lastCloudSyncUtcMs);
+    if (!Number.isFinite(maxObservedUtcMs) || maxObservedUtcMs <= 0) return null;
+    return {
+      maxObservedUtcMs,
+      lastCloudSyncUtcMs: Number.isFinite(lastCloudSyncUtcMs) && lastCloudSyncUtcMs > 0 ? lastCloudSyncUtcMs : 0,
+      ...(Number.isFinite(Number(parsed.lastTrustedServerUtcMs)) && Number(parsed.lastTrustedServerUtcMs) > 0
+        ? { lastTrustedServerUtcMs: Number(parsed.lastTrustedServerUtcMs) }
+        : {}),
+      ...(typeof parsed.rollbackDetectedAt === "string" && parsed.rollbackDetectedAt
+        ? { rollbackDetectedAt: parsed.rollbackDetectedAt }
+        : {}),
+      ...(Number.isFinite(Number(parsed.rollbackDeltaHours))
+        ? { rollbackDeltaHours: Number(parsed.rollbackDeltaHours) }
+        : {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveLicenseClockGuard(guard: LicenseClockGuard): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    const serialized = JSON.stringify(guard);
+    localStorage.setItem(STORAGE_KEY_CLOCK_GUARD, serialized);
+    dirtySqliteKeys.set(STORAGE_KEY_CLOCK_GUARD, serialized);
+    scheduleDiskMirrorSync(350);
+  } catch {}
+}
+
+export function resetLicenseClockGuard(): void {
+  try {
+    if (typeof localStorage === "undefined") return;
+    localStorage.removeItem(STORAGE_KEY_CLOCK_GUARD);
+    dirtySqliteKeys.delete(STORAGE_KEY_CLOCK_GUARD);
+  } catch {}
+}
+
 /**
- * Realiza la comprobación de estado de la licencia del cliente (Método 1: Nube / Fecha / Remoto)
+ * Actualiza la marca de tiempo monotónica ("última fecha/hora vista") para detectar
+ * si el reloj de Windows fue retrasado con intención de extender una licencia vencida.
  */
-export function checkClientLicenseStatus(license: RemoteClientLicense): LicenseCheckResult {
-  const now = new Date();
+export function touchLicenseClockGuard(nowMs: number = Date.now()): LicenseClockGuard {
+  const existing = getLicenseClockGuard();
+  if (!existing) {
+    const initial: LicenseClockGuard = {
+      maxObservedUtcMs: nowMs,
+      lastCloudSyncUtcMs: nowMs,
+    };
+    saveLicenseClockGuard(initial);
+    return initial;
+  }
+
+  // ¿El reloj retrocedió más de la tolerancia permitida (2 horas)?
+  if (nowMs < existing.maxObservedUtcMs - CLOCK_ROLLBACK_TOLERANCE_MS) {
+    const deltaHours = Math.max(1, Math.round((existing.maxObservedUtcMs - nowMs) / (1000 * 60 * 60)));
+    const flagged: LicenseClockGuard = {
+      ...existing,
+      rollbackDetectedAt: existing.rollbackDetectedAt || new Date(existing.maxObservedUtcMs).toISOString(),
+      rollbackDeltaHours: deltaHours,
+    };
+    saveLicenseClockGuard(flagged);
+    return flagged;
+  }
+
+  // Avance normal del reloj: persistir si avanzó ≥ 15 minutos o si existía una marca anterior de rollback ya corregida
+  const shouldPersist =
+    nowMs > existing.maxObservedUtcMs + 15 * 60 * 1000 ||
+    (Boolean(existing.rollbackDetectedAt) &&
+      (!existing.lastTrustedServerUtcMs || nowMs >= existing.lastTrustedServerUtcMs - SERVER_CLOCK_DRIFT_TOLERANCE_MS));
+
+  const next: LicenseClockGuard = {
+    ...existing,
+    maxObservedUtcMs: Math.max(existing.maxObservedUtcMs, nowMs),
+  };
+
+  if (
+    existing.rollbackDetectedAt &&
+    nowMs >= existing.maxObservedUtcMs - CLOCK_ROLLBACK_TOLERANCE_MS &&
+    (!existing.lastTrustedServerUtcMs || nowMs >= existing.lastTrustedServerUtcMs - SERVER_CLOCK_DRIFT_TOLERANCE_MS)
+  ) {
+    delete next.rollbackDetectedAt;
+    delete next.rollbackDeltaHours;
+  }
+
+  if (shouldPersist) {
+    saveLicenseClockGuard(next);
+  }
+  return next;
+}
+
+/**
+ * Registra una sincronización verificada contra la nube (Firebase / Google Sheets)
+ * y opcionalmente contrasta el reloj local contra la hora UTC real de internet.
+ */
+export function recordVerifiedCloudLicenseSync(
+  trustedServerUtcMs?: number | null,
+  localNowMs: number = Date.now()
+): {
+  guard: LicenseClockGuard;
+  serverClockMismatch: boolean;
+  effectiveUtcMs: number;
+} {
+  const existing = getLicenseClockGuard();
+  const hasTrustedTime =
+    typeof trustedServerUtcMs === "number" &&
+    Number.isFinite(trustedServerUtcMs) &&
+    trustedServerUtcMs > Date.UTC(2025, 0, 1);
+
+  const effectiveUtcMs = hasTrustedTime
+    ? Math.max(trustedServerUtcMs!, existing?.maxObservedUtcMs || 0)
+    : Math.max(localNowMs, existing?.maxObservedUtcMs || 0);
+
+  // Detectar si Windows está retrasado > 12h respecto a la hora real de internet
+  const serverClockMismatch =
+    hasTrustedTime && localNowMs < trustedServerUtcMs! - SERVER_CLOCK_DRIFT_TOLERANCE_MS;
+
+  const localStillBehindHighWater =
+    Boolean(existing) && localNowMs < existing!.maxObservedUtcMs - CLOCK_ROLLBACK_TOLERANCE_MS;
+
+  const isClockStillTampered = serverClockMismatch || (!hasTrustedTime && localStillBehindHighWater);
+
+  const nextGuard: LicenseClockGuard = {
+    maxObservedUtcMs: effectiveUtcMs,
+    lastCloudSyncUtcMs: effectiveUtcMs,
+    ...(hasTrustedTime ? { lastTrustedServerUtcMs: trustedServerUtcMs! } : {}),
+  };
+
+  if (isClockStillTampered) {
+    const refMs = hasTrustedTime ? trustedServerUtcMs! : existing!.maxObservedUtcMs;
+    nextGuard.rollbackDetectedAt = new Date(refMs).toISOString();
+    nextGuard.rollbackDeltaHours = Math.max(1, Math.round((refMs - localNowMs) / (1000 * 60 * 60)));
+  }
+
+  saveLicenseClockGuard(nextGuard);
+  return {
+    guard: nextGuard,
+    serverClockMismatch: Boolean(isClockStillTampered),
+    effectiveUtcMs,
+  };
+}
+
+/**
+ * Realiza la comprobación de estado de la licencia del cliente:
+ * - Verifica suspensión remota y fecha de vencimiento contra la marca de tiempo efectiva (anti-retroceso de reloj)
+ * - Detecta alteración hacia atrás del reloj de Windows
+ * - Hace cumplir el límite real de días operando sin conexión a internet (dias_gracia_offline_max)
+ */
+export function checkClientLicenseStatus(
+  license: RemoteClientLicense,
+  clockGuardOverride?: LicenseClockGuard | null
+): LicenseCheckResult {
+  const nowMs = Date.now();
+  const guard = clockGuardOverride !== undefined ? clockGuardOverride : getLicenseClockGuard();
+
+  // 1. Detectar retroceso del reloj de Windows frente a la última fecha observada o la hora real de internet
+  const behindHighWater =
+    Boolean(guard && guard.maxObservedUtcMs > 0) &&
+    nowMs < guard!.maxObservedUtcMs - CLOCK_ROLLBACK_TOLERANCE_MS;
+
+  const behindTrustedServer =
+    Boolean(guard && guard.lastTrustedServerUtcMs && guard.lastTrustedServerUtcMs > 0) &&
+    nowMs < guard!.lastTrustedServerUtcMs! - SERVER_CLOCK_DRIFT_TOLERANCE_MS;
+
+  const clockTampered = Boolean(
+    behindHighWater ||
+      behindTrustedServer ||
+      (guard?.rollbackDetectedAt &&
+        nowMs < Math.max(guard.maxObservedUtcMs || 0, guard.lastTrustedServerUtcMs || 0) - CLOCK_ROLLBACK_TOLERANCE_MS)
+  );
+
+  // Usar siempre el mayor instante confiable conocido para que atrasar Windows nunca reviva una licencia vencida
+  const effectiveNowMs = Math.max(
+    nowMs,
+    guard?.maxObservedUtcMs || 0,
+    guard?.lastTrustedServerUtcMs || 0
+  );
+
   const expDateStr = license.fecha_vencimiento_actual || "";
   const expDate = parseFlexibleDate(expDateStr);
 
@@ -1974,7 +2161,7 @@ export function checkClientLicenseStatus(license: RemoteClientLicense): LicenseC
   let isExpired = false;
 
   if (expDate) {
-    const diffTime = expDate.getTime() - now.getTime();
+    const diffTime = expDate.getTime() - effectiveNowMs;
     diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
     if (diffTime < 0) {
       isExpired = true;
@@ -1985,12 +2172,34 @@ export function checkClientLicenseStatus(license: RemoteClientLicense): LicenseC
     diffDays = 0;
   }
 
+  // 2. Calcular días transcurridos sin verificación en la nube
+  const rawMaxOffline = Number(license.dias_gracia_offline_max);
+  const maxOfflineDays =
+    Number.isFinite(rawMaxOffline) && rawMaxOffline >= 1
+      ? Math.min(30, Math.round(rawMaxOffline))
+      : DEFAULT_OFFLINE_GRACE_DAYS;
+
+  const parsedLicenseContactMs = license.ultimo_contacto_servidor
+    ? Date.parse(license.ultimo_contacto_servidor)
+    : NaN;
+  const guardCloudSyncMs = guard?.lastCloudSyncUtcMs && guard.lastCloudSyncUtcMs > 0 ? guard.lastCloudSyncUtcMs : 0;
+  const lastCloudSyncMs = Math.max(
+    guardCloudSyncMs,
+    Number.isFinite(parsedLicenseContactMs) ? parsedLicenseContactMs : 0
+  );
+
+  const daysOffline =
+    lastCloudSyncMs > 0 && effectiveNowMs > lastCloudSyncMs
+      ? (effectiveNowMs - lastCloudSyncMs) / (1000 * 60 * 60 * 24)
+      : 0;
+  const offlineExpired = lastCloudSyncMs > 0 && daysOffline > maxOfflineDays;
+
   const isExplicitlySuspended = license.estado_remoto === "SUSPENDIDO";
   const isSuspendedOrExpired = isExplicitlySuspended || isExpired || diffDays <= 0;
 
   const diasRestantes = isSuspendedOrExpired ? 0 : Math.max(0, diffDays);
 
-  let status: "ACTIVO" | "POR_VENCER" | "SUSPENDIDO" = "ACTIVO";
+  let status: LicenseCheckResult["status"] = "ACTIVO";
   let permitirAcceso = true;
   let bloqueante = false;
   let mensajeAlerta = "";
@@ -2005,11 +2214,29 @@ export function checkClientLicenseStatus(license: RemoteClientLicense): LicenseC
     permitirAcceso = false;
     bloqueante = true;
     mensajeAlerta = `Suscripción vencida (Fecha de corte: ${expDateStr || "Expirada"}). Por favor realice su Pago Móvil para reactivar el servicio.`;
+  } else if (clockTampered) {
+    status = "SUSPENDIDO";
+    permitirAcceso = false;
+    bloqueante = true;
+    mensajeAlerta =
+      "Se detectó un retroceso en la fecha u hora de esta computadora. Corrija el reloj de Windows a la fecha actual y presione 'Verificar Conexión / Revalidar' con acceso a internet.";
+  } else if (offlineExpired) {
+    status = "DESCONECTADO_GRACIA";
+    permitirAcceso = false;
+    bloqueante = true;
+    const wholeOfflineDays = Math.floor(daysOffline);
+    mensajeAlerta = `El equipo lleva ${wholeOfflineDays} días sin validar su licencia en internet (límite offline: ${maxOfflineDays} días). Conéctese brevemente a internet y presione 'Verificar Conexión / Revalidar' para continuar trabajando.`;
   } else if (diasRestantes <= 7) {
     status = "POR_VENCER";
     permitirAcceso = true;
     bloqueante = false;
     mensajeAlerta = `Aviso: Quedan ${diasRestantes} ${diasRestantes === 1 ? "día" : "días"} de vigencia en la suscripción.`;
+  } else if (daysOffline >= Math.max(1, maxOfflineDays - 2)) {
+    const remainingOffline = Math.max(1, Math.ceil(maxOfflineDays - daysOffline));
+    status = "POR_VENCER";
+    permitirAcceso = true;
+    bloqueante = false;
+    mensajeAlerta = `Modo sin conexión: conéctese a internet en los próximos ${remainingOffline} ${remainingOffline === 1 ? "día" : "días"} para revalidar automáticamente su licencia.`;
   } else {
     status = "ACTIVO";
     permitirAcceso = true;
@@ -2030,6 +2257,10 @@ export function checkClientLicenseStatus(license: RemoteClientLicense): LicenseC
     edicion: license.edicion_contratada,
     cuotaMensual: getEffectiveMonthlyFeeUsd(license, billingCfg),
     telefonoSoporte: billingCfg.whatsapp_soporte,
+    clockTampered,
+    offlineExpired,
+    daysOffline: Math.floor(daysOffline),
+    maxOfflineDays,
   };
 }
 

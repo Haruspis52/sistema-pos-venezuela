@@ -2,19 +2,26 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
     // ===============================================================
     // Assumed Data Model
     // ===============================================================
     // Collection: licenses
-    // Document ID: {licenseId} (Client ID, e.g. BDG-2026-9482)
+    // Document ID: {licenseId} (Client ID pre-created by Admin, e.g. BDG-2026-9482)
     // Fields:
     //   - cliente_id: string (1..64)
     //   - nombre_negocio: string (1..160)
     //   - rif_cedula: string (optional, <= 40)
     //   - telefono_contacto: string (optional, <= 40)
-    //   - edicion_contratada: string ('bodega' | 'fiscal' | 'ambas')
-    //   - cuota_mensual_usd: number (0..10000)
+    //   - edicion_contratada: string ('bodega' | 'fiscal' | 'ambas') [Admin-controlled; defaults to 'bodega' on initial activation if unset]
+    //   - cuota_mensual_usd: number (0..10000) [Admin-controlled]
+    //   - cuota_personalizada_usd: number (optional, 0..10000) [Admin-controlled]
     //   - monto_instalacion_usd: number (optional, 0..10000)
+    //   - dias_gracia_offline_max: number (optional, 1..30) [Admin-controlled]
     //   - fecha_instalacion: string (optional, YYYY-MM-DD)
     //   - fecha_vencimiento_actual: string (YYYY-MM-DD)
     //   - estado_remoto: string ('ACTIVO' | 'RENOVAR' | 'SUSPENDIDO')
@@ -22,6 +29,7 @@ service cloud.firestore {
     //   - version_instalada: string (optional, <= 32)
     //   - motivo_bloqueo: string (optional, <= 300)
     //   - observaciones: string (optional, <= 500)
+    //   - notas: string (optional, <= 500)
     // ===============================================================
 
     // Helper Functions
@@ -72,11 +80,33 @@ service cloud.firestore {
         (data.edicion_contratada is string && data.edicion_contratada in ['bodega', 'fiscal', 'ambas']);
     }
 
+    // Blueprint validation helper enforced on every non-admin license update
+    function isValidLicensePayload(data, licenseId) {
+      return (!('cliente_id' in data) || (data.cliente_id is string && data.cliente_id.size() > 0 && data.cliente_id.size() <= 64 && data.cliente_id == licenseId)) &&
+        isOptionalString(data, 'nombre_negocio', 160) &&
+        isOptionalString(data, 'rif_cedula', 40) &&
+        isOptionalString(data, 'telefono_contacto', 40) &&
+        isValidEdition(data) &&
+        isOptionalNumber(data, 'cuota_mensual_usd', 0, 10000) &&
+        isOptionalNumber(data, 'cuota_personalizada_usd', 0, 10000) &&
+        isOptionalNumber(data, 'monto_instalacion_usd', 0, 10000) &&
+        isOptionalNumber(data, 'dias_gracia_offline_max', 1, 30) &&
+        (!('fecha_instalacion' in data) || data.fecha_instalacion == '' || isDateString(data.fecha_instalacion)) &&
+        (!('fecha_vencimiento_actual' in data) || data.fecha_vencimiento_actual == '' || isDateString(data.fecha_vencimiento_actual)) &&
+        (!('estado_remoto' in data) || (data.estado_remoto is string && data.estado_remoto in ['ACTIVO', 'RENOVAR', 'SUSPENDIDO'])) &&
+        isOptionalString(data, 'ultimo_contacto', 64) &&
+        isOptionalString(data, 'version_instalada', 32) &&
+        isOptionalString(data, 'motivo_bloqueo', 300) &&
+        isOptionalString(data, 'observaciones', 500) &&
+        isOptionalString(data, 'notas', 500);
+    }
+
     // Action 1: Lightweight heartbeat ping (only updates ultimo_contacto & version_instalada)
     function isValidHeartbeatUpdate() {
-      return incoming().diff(existing()).affectedKeys().hasOnly(['ultimo_contacto', 'version_instalada']) &&
-        isOptionalString(incoming(), 'ultimo_contacto', 64) &&
-        isOptionalString(incoming(), 'version_instalada', 32);
+      return incoming().diff(existing()).affectedKeys().hasOnly([
+        'ultimo_contacto',
+        'version_instalada'
+      ]);
     }
 
     // Action 2: Atomic one-time consumption of admin-set 'RENOVAR' -> 'ACTIVO' (+1 month)
@@ -90,10 +120,7 @@ service cloud.firestore {
           'motivo_bloqueo',
           'ultimo_contacto',
           'version_instalada'
-        ]) &&
-        isOptionalString(incoming(), 'motivo_bloqueo', 300) &&
-        isOptionalString(incoming(), 'ultimo_contacto', 64) &&
-        isOptionalString(incoming(), 'version_instalada', 32);
+        ]);
     }
 
     // Action 3: Automatic expiry transition 'ACTIVO' -> 'SUSPENDIDO'
@@ -105,13 +132,11 @@ service cloud.firestore {
           'motivo_bloqueo',
           'ultimo_contacto',
           'version_instalada'
-        ]) &&
-        isOptionalString(incoming(), 'motivo_bloqueo', 300) &&
-        isOptionalString(incoming(), 'ultimo_contacto', 64) &&
-        isOptionalString(incoming(), 'version_instalada', 32);
+        ]);
     }
 
-    // Action 4: Business profile / edition sync (never modifies estado_remoto or fecha_vencimiento_actual)
+    // Action 4: Business profile sync after activation
+    // Strictly forbids changing edicion_contratada, cuota_mensual_usd, estado_remoto, fecha_vencimiento_actual, or dias_gracia_offline_max
     function isValidBusinessProfileUpdate() {
       return normalizedEstado(existing()) != 'SUSPENDIDO' &&
         incoming().diff(existing()).affectedKeys().hasOnly([
@@ -119,30 +144,43 @@ service cloud.firestore {
           'nombre_negocio',
           'rif_cedula',
           'telefono_contacto',
-          'edicion_contratada',
-          'cuota_mensual_usd',
           'fecha_instalacion',
           'version_instalada',
           'ultimo_contacto',
           'observaciones'
-        ]) &&
-        isOptionalString(incoming(), 'cliente_id', 64) &&
-        isOptionalString(incoming(), 'nombre_negocio', 160) &&
-        isOptionalString(incoming(), 'rif_cedula', 40) &&
-        isOptionalString(incoming(), 'telefono_contacto', 40) &&
-        isValidEdition(incoming()) &&
-        isOptionalNumber(incoming(), 'cuota_mensual_usd', 0, 10000) &&
-        (!('fecha_instalacion' in incoming().diff(existing()).affectedKeys()) || isDateString(incoming().fecha_instalacion)) &&
-        isOptionalString(incoming(), 'version_instalada', 32) &&
-        isOptionalString(incoming(), 'ultimo_contacto', 64) &&
-        isOptionalString(incoming(), 'observaciones', 500);
+        ]);
     }
 
-    // Action 5: Initial activation on a pre-created license doc that has no expiration date yet
+    // Action 5: One-time initial activation on an Admin pre-created license doc that has no expiration date yet.
+    // Supports minimal admin docs (even containing only cliente_id or empty fields).
+    // Prevents edition escalation: if admin pre-set edicion_contratada it cannot change; if unset, only 'bodega' is permitted.
+    function isValidInitialEditionAssignment() {
+      return !('edicion_contratada' in incoming().diff(existing()).affectedKeys()) || (
+        (!('edicion_contratada' in existing()) || existing().edicion_contratada == '') &&
+        incoming().edicion_contratada == 'bodega'
+      );
+    }
+
+    function isValidInitialEstadoAssignment() {
+      return !('estado_remoto' in incoming().diff(existing()).affectedKeys()) || (
+        (!('estado_remoto' in existing()) || existing().estado_remoto == '') &&
+        incoming().estado_remoto == 'ACTIVO'
+      );
+    }
+
+    function isValidInitialFeeAssignment() {
+      return !('cuota_mensual_usd' in incoming().diff(existing()).affectedKeys()) || (
+        !('cuota_mensual_usd' in existing())
+      );
+    }
+
     function isValidInitialActivationDateUpdate() {
       return normalizedEstado(existing()) != 'SUSPENDIDO' &&
         (!('fecha_vencimiento_actual' in existing()) || existing().fecha_vencimiento_actual == '') &&
         isDateString(incoming().fecha_vencimiento_actual) &&
+        isValidInitialEditionAssignment() &&
+        isValidInitialEstadoAssignment() &&
+        isValidInitialFeeAssignment() &&
         incoming().diff(existing()).affectedKeys().hasOnly([
           'cliente_id',
           'nombre_negocio',
@@ -152,69 +190,25 @@ service cloud.firestore {
           'cuota_mensual_usd',
           'fecha_instalacion',
           'fecha_vencimiento_actual',
-          'version_instalada',
-          'ultimo_contacto',
-          'observaciones'
-        ]) &&
-        isOptionalString(incoming(), 'cliente_id', 64) &&
-        isOptionalString(incoming(), 'nombre_negocio', 160) &&
-        isOptionalString(incoming(), 'rif_cedula', 40) &&
-        isOptionalString(incoming(), 'telefono_contacto', 40) &&
-        isValidEdition(incoming()) &&
-        isOptionalNumber(incoming(), 'cuota_mensual_usd', 0, 10000) &&
-        (!('fecha_instalacion' in incoming().diff(existing()).affectedKeys()) || isDateString(incoming().fecha_instalacion)) &&
-        isOptionalString(incoming(), 'version_instalada', 32) &&
-        isOptionalString(incoming(), 'ultimo_contacto', 64) &&
-        isOptionalString(incoming(), 'observaciones', 500);
-    }
-
-    function isValidLicenseCreate(licenseId) {
-      return incoming().keys().hasOnly([
-          'cliente_id',
-          'nombre_negocio',
-          'rif_cedula',
-          'telefono_contacto',
-          'edicion_contratada',
-          'cuota_mensual_usd',
-          'monto_instalacion_usd',
-          'fecha_instalacion',
-          'fecha_vencimiento_actual',
           'estado_remoto',
           'version_instalada',
           'ultimo_contacto',
-          'motivo_bloqueo',
           'observaciones'
-        ]) &&
-        incoming().cliente_id == licenseId &&
-        incoming().nombre_negocio is string && incoming().nombre_negocio.size() > 0 && incoming().nombre_negocio.size() <= 160 &&
-        isValidEdition(incoming()) &&
-        'edicion_contratada' in incoming() &&
-        incoming().estado_remoto in ['ACTIVO', 'SUSPENDIDO'] &&
-        isDateString(incoming().fecha_vencimiento_actual) &&
-        isOptionalString(incoming(), 'rif_cedula', 40) &&
-        isOptionalString(incoming(), 'telefono_contacto', 40) &&
-        isOptionalNumber(incoming(), 'cuota_mensual_usd', 0, 10000) &&
-        isOptionalNumber(incoming(), 'monto_instalacion_usd', 0, 10000) &&
-        (!('fecha_instalacion' in incoming()) || isDateString(incoming().fecha_instalacion)) &&
-        isOptionalString(incoming(), 'version_instalada', 32) &&
-        isOptionalString(incoming(), 'ultimo_contacto', 64) &&
-        isOptionalString(incoming(), 'motivo_bloqueo', 300) &&
-        isOptionalString(incoming(), 'observaciones', 500);
+        ]);
     }
 
     match /licenses/{licenseId} {
-      // Individual client POS terminals verify their own license document by exact ID
+      // Individual client POS terminals verify their own pre-created license document by exact ID
       allow get: if isValidId(licenseId);
 
-      // Only authenticated admin can list all client licenses or delete records
-      allow list, delete: if isAdmin();
+      // STRICT: Only the authenticated Admin (or Firebase Console) can list, create, or delete licenses.
+      // Clients can NEVER self-create arbitrary licenses.
+      allow list, create, delete: if isAdmin();
 
-      // New installation self-registration with strict schema validation
-      allow create: if isAdmin() || (isValidId(licenseId) && isValidLicenseCreate(licenseId));
-
-      // Strict action-based updates preventing clients from self-activating or tampering with expiration dates
+      // Strict blueprint-validated action-based updates preventing self-activation, edition escalation, or expiry tampering
       allow update: if isAdmin() || (
-        isValidId(licenseId) && (
+        isValidId(licenseId) &&
+        isValidLicensePayload(incoming(), licenseId) && (
           isValidHeartbeatUpdate() ||
           isValidConsumeRenovarUpdate() ||
           isValidAutoSuspendUpdate() ||
@@ -234,11 +228,6 @@ service cloud.firestore {
     match /test/{docId} {
       allow get: if docId == 'connection';
       allow list, write: if false;
-    }
-
-    // Default deny for all other collections and documents
-    match /{document=**} {
-      allow read, write: if false;
     }
   }
 }

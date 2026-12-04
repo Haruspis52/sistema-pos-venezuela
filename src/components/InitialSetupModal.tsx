@@ -40,6 +40,7 @@ import {
   parseContractedEdition,
   getCuotaMensualPorEdicion,
   prepararSistemaParaNuevoCliente,
+  recordVerifiedCloudLicenseSync,
 } from "../mockDb";
 import {
   verifyLicenseOnline,
@@ -158,6 +159,7 @@ export const InitialSetupModal: React.FC<InitialSetupModalProps> = ({
           datosInscritos: yaInscritos,
         });
         saveRemoteLicense(normalizedLic);
+        recordVerifiedCloudLicenseSync(res.trustedNowMs);
         setUnlockedWithMasterCode(false);
         if (contracted === "bodega") {
           revokeFiscalEdition();
@@ -335,24 +337,13 @@ export const InitialSetupModal: React.FC<InitialSetupModalProps> = ({
       saveStoredCurrentUser(users[adminIdx]);
     }
 
-    // 3. Calcular fecha de instalación (hoy), fecha de vencimiento (1 mes) y cuota mensual ($15 Bodega / $25 Fiscal / $35 Ambas)
+    // 3. Calcular fecha de instalación (hoy), respetar vencimiento de Firebase si ya existía (o +1 mes si era nuevo) y cuota
     const fechaInstalacionHoy = getTodayDateStr();
-    const fechaVencimientoUnMes = getOneMonthExpiryFromToday();
+    let fechaVencimientoFinal =
+      licenseResult?.license?.fecha_vencimiento_actual || getOneMonthExpiryFromToday();
     const cuotaMensualUsd = getCuotaMensualPorEdicion(finalContractedEdition);
 
-    saveRemoteLicense({
-      ...currentLic,
-      cliente_id: finalClienteId,
-      nombre_negocio: config.nombreComercial,
-      rif_cedula: config.rif,
-      telefono_contacto: config.telefono,
-      edicion_contratada: finalContractedEdition,
-      cuota_mensual_usd: cuotaMensualUsd,
-      fecha_instalacion: fechaInstalacionHoy,
-      fecha_vencimiento_actual: fechaVencimientoUnMes,
-    });
-
-    // 4. Registrar automáticamente los datos del negocio, cuota_mensual_usd y fecha_vencimiento_actual en Firebase Firestore
+    // 4. Registrar automáticamente los datos del negocio y activar vigencia inicial en Firebase Firestore
     // Nota: Excluye expresamente 'direccion_fiscal' por requerimiento.
     try {
       const fbRes = await autoRegisterBusinessInFirestore({
@@ -363,19 +354,32 @@ export const InitialSetupModal: React.FC<InitialSetupModalProps> = ({
         edicionContratada: finalContractedEdition,
         cuotaMensualUsd,
         fechaInstalacion: fechaInstalacionHoy,
-        fechaVencimientoActual: fechaVencimientoUnMes,
+        fechaVencimientoActual: fechaVencimientoFinal,
         forceEditionUpgrade: unlockedWithMasterCode,
       });
-      if (fbRes.success) {
-        console.log("[InitialSetup] Datos comerciales, cuota_mensual_usd y fecha_vencimiento_actual registrados en Firebase Firestore.");
+      if (fbRes.success && fbRes.fechaVencimientoActual) {
+        fechaVencimientoFinal = fbRes.fechaVencimientoActual;
+        console.log("[InitialSetup] Datos comerciales y vigencia inicial sincronizados en Firebase Firestore.");
       }
     } catch (err) {
       console.warn("[InitialSetup] Error registrando datos en Firebase:", err);
     }
 
+    saveRemoteLicense({
+      ...currentLic,
+      cliente_id: finalClienteId,
+      nombre_negocio: config.nombreComercial,
+      rif_cedula: config.rif,
+      telefono_contacto: config.telefono,
+      edicion_contratada: finalContractedEdition,
+      cuota_mensual_usd: cuotaMensualUsd,
+      fecha_instalacion: fechaInstalacionHoy,
+      fecha_vencimiento_actual: fechaVencimientoFinal,
+    });
+
     onComplete(config, finalActiveEdition, selectedPosMode);
     showToast(
-      `✅ ¡Configuración guardada para "${config.nombreComercial}"! Vigencia activa hasta ${fechaVencimientoUnMes}.`
+      `✅ ¡Configuración guardada para "${config.nombreComercial}"! Vigencia activa hasta ${fechaVencimientoFinal}.`
     );
     onClose();
   };

@@ -3,14 +3,12 @@ import {
   doc,
   getDocFromServer,
   getDoc,
-  setDoc,
   updateDoc,
   runTransaction,
 } from "firebase/firestore";
 import { RemoteClientLicense, GlobalBillingConfig } from "../types";
 import { APP_VERSION } from "../version";
 import {
-  getStoredRegisteredLicenses,
   getDefault30DaysExpiry,
   parseContractedEdition,
   getCuotaMensualPorEdicion,
@@ -19,7 +17,31 @@ import {
   saveGlobalBillingConfig,
   normalizeGlobalBillingConfig,
   parseFlexibleDate,
+  DEFAULT_OFFLINE_GRACE_DAYS,
 } from "../mockDb";
+
+/**
+ * Consulta la hora UTC real de internet a través del servidor local (/api/license/network-time).
+ * Devuelve null si el equipo está offline o sin respuesta en 3.5s.
+ */
+export async function fetchTrustedNetworkTimeMs(): Promise<number | null> {
+  if (typeof window === "undefined" || typeof fetch !== "function") return null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    const res = await fetch("/api/license/network-time", {
+      cache: "no-store",
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data && data.ok && typeof data.utcMs === "number" && Number.isFinite(data.utcMs)) {
+      return data.utcMs;
+    }
+  } catch {}
+  return null;
+}
 
 export enum FirestoreOperationType {
   CREATE = "create",
@@ -222,7 +244,8 @@ export function hasLicenseCompleteBusinessData(data: {
  * 3) ACTIVO vigente o SUSPENDIDO -> Actualiza ultimo_contacto y version_instalada en segundo plano.
  */
 export async function fetchRemoteLicenseFromFirestore(
-  clienteId: string
+  clienteId: string,
+  trustedNowMs?: number | null
 ): Promise<{
   success: boolean;
   found: boolean;
@@ -231,6 +254,7 @@ export async function fetchRemoteLicenseFromFirestore(
   autoRenewed?: boolean;
   autoSuspended?: boolean;
   previousExpiry?: string;
+  trustedNowMs?: number | null;
   error?: string;
 }> {
   const cleanId = clienteId.trim();
@@ -263,7 +287,11 @@ export async function fetchRemoteLicenseFromFirestore(
 
     if (snap.exists()) {
       const data = snap.data() as any;
-      const now = new Date();
+      const effectiveTrustedMs =
+        typeof trustedNowMs === "number" && Number.isFinite(trustedNowMs) && trustedNowMs > Date.UTC(2025, 0, 1)
+          ? trustedNowMs
+          : null;
+      const now = effectiveTrustedMs ? new Date(effectiveTrustedMs) : new Date();
       const nowIso = now.toISOString();
 
       // Normalizar nombre de campo y mayúsculas/minúsculas (acepta estado_remoto, estado o status)
@@ -279,7 +307,8 @@ export async function fetchRemoteLicenseFromFirestore(
 
       let estadoRemoto: "ACTIVO" | "SUSPENDIDO" =
         detectedEstado === "SUSPENDIDO" ? "SUSPENDIDO" : "ACTIVO";
-      let fechaVencimiento = rawFechaVencimiento || "2026-11-15";
+      // Si el admin solo creó el Client ID sin fecha todavía, calcular +1 mes como vigencia inicial pendiente
+      let fechaVencimiento = rawFechaVencimiento || addOneCalendarMonth(now);
       let motivoBloqueo: string =
         data.motivo_bloqueo ||
         (detectedEstado === "SUSPENDIDO"
@@ -481,6 +510,12 @@ export async function fetchRemoteLicenseFromFirestore(
       const customFee =
         Number.isFinite(rawCustomFee) && rawCustomFee > 0 ? rawCustomFee : undefined;
 
+      const rawOfflineGrace = Number(data.dias_gracia_offline_max);
+      const offlineGraceDays =
+        Number.isFinite(rawOfflineGrace) && rawOfflineGrace >= 1
+          ? Math.min(30, Math.round(rawOfflineGrace))
+          : DEFAULT_OFFLINE_GRACE_DAYS;
+
       const remoteLicense: RemoteClientLicense = {
         cliente_id: targetDocId,
         nombre_negocio: data.nombre_negocio || data.nombre || "Negocio Registrado",
@@ -498,7 +533,7 @@ export async function fetchRemoteLicenseFromFirestore(
         fecha_instalacion: data.fecha_instalacion || "2026-01-01",
         fecha_vencimiento_actual: fechaVencimiento,
         estado_remoto: estadoRemoto,
-        dias_gracia_offline_max: 30,
+        dias_gracia_offline_max: offlineGraceDays,
         ultimo_contacto_servidor: nowIso,
         version_instalada: APP_VERSION,
         motivo_bloqueo: motivoBloqueo,
@@ -513,6 +548,7 @@ export async function fetchRemoteLicenseFromFirestore(
         autoRenewed,
         autoSuspended,
         previousExpiry,
+        trustedNowMs: effectiveTrustedMs,
       };
     }
 
@@ -555,38 +591,26 @@ export async function saveLicenseToFirestore(
     } catch {}
 
     if (docExists) {
-      // Si el documento ya existe en Firestore, actualizar únicamente edición, versión instalada y metadatos del comercio
-      // sin sobrescribir fecha_vencimiento_actual ni estado_remoto configurados en la consola
+      // Actualizar únicamente metadatos del comercio y heartbeat permitidos por firestore.rules
+      // (nunca modifica edicion_contratada, cuota_mensual_usd, estado_remoto ni fecha_vencimiento_actual)
       await updateDoc(licenseRef, {
         cliente_id: targetDocId,
-        nombre_negocio: license.nombre_negocio,
-        rif_cedula: license.rif_cedula,
-        telefono_contacto: license.telefono_contacto,
-        edicion_contratada: license.edicion_contratada,
-        cuota_mensual_usd: license.cuota_mensual_usd,
-        version_instalada: license.version_instalada || APP_VERSION,
+        nombre_negocio: String(license.nombre_negocio || "").trim().slice(0, 160),
+        rif_cedula: String(license.rif_cedula || "").trim().slice(0, 40),
+        telefono_contacto: String(license.telefono_contacto || "").trim().slice(0, 40),
+        version_instalada: String(license.version_instalada || APP_VERSION).slice(0, 32),
         ultimo_contacto: new Date().toISOString(),
-        observaciones: license.observaciones || "",
+        observaciones: String(license.observaciones || "").slice(0, 500),
       });
-    } else {
-      await setDoc(licenseRef, {
-        cliente_id: targetDocId,
-        nombre_negocio: license.nombre_negocio,
-        rif_cedula: license.rif_cedula,
-        telefono_contacto: license.telefono_contacto,
-        edicion_contratada: license.edicion_contratada,
-        cuota_mensual_usd: license.cuota_mensual_usd,
-        monto_instalacion_usd: license.monto_instalacion_usd,
-        fecha_instalacion: license.fecha_instalacion,
-        fecha_vencimiento_actual: license.fecha_vencimiento_actual,
-        estado_remoto:
-          license.estado_remoto === "SUSPENDIDO" ? "SUSPENDIDO" : "ACTIVO",
-        version_instalada: license.version_instalada || APP_VERSION,
-        ultimo_contacto: new Date().toISOString(),
-        observaciones: license.observaciones || "",
-      });
+      return true;
     }
-    return true;
+
+    // Seguridad estricta: el cliente POS nunca crea documentos nuevos en licenses/.
+    // Toda licencia debe existir previamente creada por el Administrador en Firebase.
+    console.warn(
+      `[Firebase] Se omitió escritura para '${targetDocId}' porque el Client ID no existe previamente en Firestore.`
+    );
+    return false;
   } catch (err) {
     logFirestoreError(
       err,
@@ -641,15 +665,27 @@ export async function autoRegisterBusinessInFirestore(params: {
   try {
     let docExists = false;
     let existingEdition: string | undefined;
+    let existingEstado: string | undefined;
+    let existingCuota: number | undefined;
     let existingFechaVencimiento: string | undefined;
 
-    // Si el documento existía en Firestore con la versión original (p. ej. minúsculas), respetarla y leer su edicion_contratada
+    // Verificar que el documento fue pre-creado por el Administrador en Firestore
     try {
       const snapUpper = await getDocFromServer(licenseRef).catch(() => getDoc(licenseRef));
       if (snapUpper.exists()) {
         docExists = true;
         const d = snapUpper.data() as any;
-        existingEdition = d.edicion_contratada || d.edicion;
+        existingEdition =
+          typeof d.edicion_contratada === "string" && d.edicion_contratada.trim()
+            ? d.edicion_contratada.trim()
+            : typeof d.edicion === "string" && d.edicion.trim()
+            ? d.edicion.trim()
+            : undefined;
+        existingEstado =
+          typeof d.estado_remoto === "string" && d.estado_remoto.trim()
+            ? d.estado_remoto.trim()
+            : undefined;
+        existingCuota = typeof d.cuota_mensual_usd === "number" ? d.cuota_mensual_usd : undefined;
         existingFechaVencimiento =
           typeof d.fecha_vencimiento_actual === "string" &&
           d.fecha_vencimiento_actual.trim().length > 0
@@ -663,7 +699,17 @@ export async function autoRegisterBusinessInFirestore(params: {
           targetDocId = cleanRaw;
           licenseRef = rawRef;
           const d = snapRaw.data() as any;
-          existingEdition = d.edicion_contratada || d.edicion;
+          existingEdition =
+            typeof d.edicion_contratada === "string" && d.edicion_contratada.trim()
+              ? d.edicion_contratada.trim()
+              : typeof d.edicion === "string" && d.edicion.trim()
+              ? d.edicion.trim()
+              : undefined;
+          existingEstado =
+            typeof d.estado_remoto === "string" && d.estado_remoto.trim()
+              ? d.estado_remoto.trim()
+              : undefined;
+          existingCuota = typeof d.cuota_mensual_usd === "number" ? d.cuota_mensual_usd : undefined;
           existingFechaVencimiento =
             typeof d.fecha_vencimiento_actual === "string" &&
             d.fecha_vencimiento_actual.trim().length > 0
@@ -673,13 +719,20 @@ export async function autoRegisterBusinessInFirestore(params: {
       }
     } catch {}
 
-    // Respetar la edición configurada en Firebase a menos que el documento sea nuevo o se haya usado el código maestro
-    const finalEdition =
-      existingEdition && !params.forceEditionUpgrade
-        ? parseContractedEdition(existingEdition)
-        : params.edicionContratada;
+    if (!docExists) {
+      return {
+        success: false,
+        error: `El Client ID "${cleanRaw}" no existe en Firebase. Debe ser creado primero por el administrador.`,
+      };
+    }
 
-    const cuotaMensualUsd = getCuotaMensualPorEdicion(finalEdition);
+    // Seguridad estricta: respetar siempre la edición definida por el administrador en Firebase.
+    // Si el documento solo tenía el Client ID (sin edición asignada), se inicializa únicamente como 'bodega'.
+    const finalEdition = existingEdition
+      ? parseContractedEdition(existingEdition)
+      : "bodega";
+
+    const cuotaMensualUsd = existingCuota ?? getCuotaMensualPorEdicion(finalEdition);
     const fechaInstalacion = params.fechaInstalacion || getTodayDateStr();
     const computedExpiry =
       existingFechaVencimiento ||
@@ -688,31 +741,31 @@ export async function autoRegisterBusinessInFirestore(params: {
 
     const basePayload: Record<string, any> = {
       cliente_id: targetDocId,
-      nombre_negocio: params.nombreNegocio.trim(),
-      rif_cedula: params.rifCedula.trim().toUpperCase(),
-      telefono_contacto: (params.telefonoContacto || "").trim(),
-      edicion_contratada: finalEdition,
-      cuota_mensual_usd: cuotaMensualUsd,
+      nombre_negocio: params.nombreNegocio.trim().slice(0, 160),
+      rif_cedula: params.rifCedula.trim().toUpperCase().slice(0, 40),
+      telefono_contacto: (params.telefonoContacto || "").trim().slice(0, 40),
       fecha_instalacion: fechaInstalacion,
-      version_instalada: APP_VERSION,
+      version_instalada: APP_VERSION.slice(0, 32),
       ultimo_contacto: new Date().toISOString(),
     };
 
-    if (docExists) {
-      // Solo enviar fecha_vencimiento_actual si el documento pre-creado en Firebase aún no tenía fecha asignada
-      if (!existingFechaVencimiento) {
-        basePayload.fecha_vencimiento_actual = computedExpiry;
+    // Activación inicial única (cuando el administrador solo creó el Client ID sin fecha de vencimiento todavía)
+    if (!existingFechaVencimiento) {
+      basePayload.fecha_vencimiento_actual = computedExpiry;
+      if (!existingEstado) {
+        basePayload.estado_remoto = "ACTIVO";
       }
-      await updateDoc(licenseRef, basePayload);
-    } else {
-      await setDoc(licenseRef, {
-        ...basePayload,
-        fecha_vencimiento_actual: computedExpiry,
-        estado_remoto: "ACTIVO",
-      });
+      if (!existingEdition) {
+        basePayload.edicion_contratada = "bodega";
+      }
+      if (existingCuota === undefined) {
+        basePayload.cuota_mensual_usd = cuotaMensualUsd;
+      }
     }
 
-    console.log(`[Firebase] Auto-registro exitoso para '${targetDocId}':`, basePayload);
+    await updateDoc(licenseRef, basePayload);
+
+    console.log(`[Firebase] Datos del comercio registrados para '${targetDocId}':`, basePayload);
 
     return {
       success: true,
@@ -729,16 +782,16 @@ export async function autoRegisterBusinessInFirestore(params: {
   }
 }
 
-
 /**
- * Valida un Client ID ingresado por el cliente durante el asistente de activación inicial.
- * Prioriza Firestore, luego Google Sheets API y soporta DEMO/CLI-001 para pruebas locales.
+ * Valida estrictamente un Client ID contra el servidor en la nube (Firebase Firestore y respaldo Google Sheets).
+ * No acepta códigos DEMO, patrones algorítmicos inventados ni catálogos locales offline.
  */
 export async function verifyLicenseOnline(clienteId: string): Promise<{
   success: boolean;
   valid: boolean;
   license?: RemoteClientLicense;
   datosInscritos?: boolean;
+  trustedNowMs?: number | null;
   message: string;
 }> {
   const cleanId = clienteId.trim().toUpperCase();
@@ -750,9 +803,21 @@ export async function verifyLicenseOnline(clienteId: string): Promise<{
     };
   }
 
-  // 1. Consultar primero en Firebase Firestore en tiempo real (si está conectado)
+  if (!/^[A-Z0-9_\-]{3,64}$/.test(cleanId)) {
+    return {
+      success: false,
+      valid: false,
+      message:
+        "Formato de Client ID inválido. Use solo letras, números, guiones (-) o guiones bajos (_).",
+    };
+  }
+
+  const trustedNowMs = await fetchTrustedNetworkTimeMs();
+  let hadNetworkError = false;
+
+  // 1. Fuente oficial obligatoria: Firebase Firestore en tiempo real
   try {
-    const fsRes = await fetchRemoteLicenseFromFirestore(cleanId);
+    const fsRes = await fetchRemoteLicenseFromFirestore(cleanId, trustedNowMs);
     if (fsRes.success && fsRes.found && fsRes.license) {
       const lic = fsRes.license;
       if (lic.estado_remoto === "SUSPENDIDO") {
@@ -761,6 +826,7 @@ export async function verifyLicenseOnline(clienteId: string): Promise<{
           valid: false,
           license: lic,
           datosInscritos: Boolean(fsRes.datosInscritos),
+          trustedNowMs,
           message: fsRes.autoSuspended
             ? `Esta licencia venció el ${lic.fecha_vencimiento_actual} y fue marcada automáticamente como SUSPENDIDA en Firebase.`
             : lic.motivo_bloqueo ||
@@ -772,18 +838,23 @@ export async function verifyLicenseOnline(clienteId: string): Promise<{
         valid: true,
         license: lic,
         datosInscritos: Boolean(fsRes.datosInscritos),
+        trustedNowMs,
         message: fsRes.autoRenewed
           ? `¡Renovación automática aplicada en Firebase! Licencia activa hasta ${lic.fecha_vencimiento_actual}.`
           : fsRes.datosInscritos
           ? `Licencia validada en la nube con todos los datos del comercio inscritos (${lic.nombre_negocio} • RIF: ${lic.rif_cedula}). Válida hasta ${lic.fecha_vencimiento_actual}.`
-          : `Licencia validada en servidor en la nube. Válida hasta ${lic.fecha_vencimiento_actual}.`,
+          : `Licencia validada en Firebase. Complete los datos de su comercio para activar el periodo vigente hasta ${lic.fecha_vencimiento_actual}.`,
       };
     }
+    if (!fsRes.success) {
+      hadNetworkError = true;
+    }
   } catch (e) {
-    console.warn("[Licencia] Fallo de consulta directa en Firestore, intentando métodos locales:", e);
+    hadNetworkError = true;
+    console.warn("[Licencia] Fallo de consulta directa en Firestore:", e);
   }
 
-  // 2. Consultar como respaldo en Google Sheets API (si existe el backend configurado)
+  // 2. Respaldo remoto opcional: Google Sheets API (solo si está configurado en el servidor)
   try {
     const res = await fetch(`/api/license/sync?clienteId=${encodeURIComponent(cleanId)}`);
     if (res.ok) {
@@ -798,11 +869,11 @@ export async function verifyLicenseOnline(clienteId: string): Promise<{
           edicion_contratada: parseContractedEdition(data.edicion),
           cuota_mensual_usd: Number(data.cuotaUsd || 15),
           monto_instalacion_usd: 50,
-          fecha_instalacion: data.fechaInstalacion || "2026-01-01",
+          fecha_instalacion: data.fechaInstalacion || getTodayDateStr(),
           fecha_vencimiento_actual: data.fechaVencimiento || getDefault30DaysExpiry(),
           estado_remoto: isSuspended ? "SUSPENDIDO" : "ACTIVO",
-          dias_gracia_offline_max: 30,
-          ultimo_contacto_servidor: new Date().toISOString(),
+          dias_gracia_offline_max: DEFAULT_OFFLINE_GRACE_DAYS,
+          ultimo_contacto_servidor: new Date(trustedNowMs || Date.now()).toISOString(),
           motivo_bloqueo: data.motivo || "",
         };
         const datosInscritos = hasLicenseCompleteBusinessData({
@@ -817,6 +888,7 @@ export async function verifyLicenseOnline(clienteId: string): Promise<{
             valid: false,
             license: lic,
             datosInscritos,
+            trustedNowMs,
             message: "Esta licencia se encuentra suspendida en Google Sheets.",
           };
         }
@@ -826,6 +898,7 @@ export async function verifyLicenseOnline(clienteId: string): Promise<{
           valid: true,
           license: lic,
           datosInscritos,
+          trustedNowMs,
           message: `Licencia activa validada en Google Sheets. Válida hasta ${lic.fecha_vencimiento_actual}.`,
         };
       }
@@ -834,112 +907,12 @@ export async function verifyLicenseOnline(clienteId: string): Promise<{
     console.warn("[Licencia] Fallo de consulta en Google Sheets:", e);
   }
 
-  // 3. Consultar en el catálogo de Licencias Registradas del Administrador (Local / Offline)
-  try {
-    const registered = getStoredRegisteredLicenses();
-    const foundReg = registered.find(
-      (r) => r.cliente_id.trim().toUpperCase() === cleanId
-    );
-
-    if (foundReg) {
-      const isSuspended = foundReg.estado === "SUSPENDIDO";
-      const lic: RemoteClientLicense = {
-        cliente_id: foundReg.cliente_id,
-        nombre_negocio: foundReg.nombre_referencia || "Negocio Registrado",
-        rif_cedula: "J-00000000-0",
-        telefono_contacto: "",
-        edicion_contratada: foundReg.edicion_contratada,
-        cuota_mensual_usd: foundReg.cuota_mensual_usd,
-        monto_instalacion_usd: 50,
-        fecha_instalacion: foundReg.fecha_emision || new Date().toISOString().split("T")[0],
-        fecha_vencimiento_actual: foundReg.fecha_vencimiento || getDefault30DaysExpiry(),
-        estado_remoto: foundReg.estado,
-        dias_gracia_offline_max: 30,
-        ultimo_contacto_servidor: new Date().toISOString(),
-        observaciones: foundReg.notas || "Licencia emitida por el Administrador",
-      };
-
-      if (isSuspended) {
-        return {
-          success: true,
-          valid: false,
-          license: lic,
-          message: "Esta licencia se encuentra suspendida administrativamente.",
-        };
-      }
-
-      return {
-        success: true,
-        valid: true,
-        license: lic,
-        message: `¡Licencia oficial verificada (${foundReg.edicion_contratada === "fiscal" ? "Edición Fiscal SENIAT" : "Edición Bodega y Mostrador"})! Válida hasta ${lic.fecha_vencimiento_actual}.`,
-      };
-    }
-  } catch (e) {
-    console.error("[Licencia] Error consultando catálogo registrado:", e);
-  }
-
-  // 4. Códigos autorizados de Demostración y Pruebas Locales
-  if (cleanId === "DEMO" || cleanId === "CLI-DEMO" || cleanId === "CLI-001" || cleanId === "POS-DEMO") {
-    const demoLic: RemoteClientLicense = {
-      cliente_id: cleanId,
-      nombre_negocio: "Comercio Demostración",
-      rif_cedula: "J-00000000-0",
-      telefono_contacto: "",
-      edicion_contratada: "bodega",
-      cuota_mensual_usd: 15,
-      monto_instalacion_usd: 50,
-      fecha_instalacion: new Date().toISOString().split("T")[0],
-      fecha_vencimiento_actual: getDefault30DaysExpiry(),
-      estado_remoto: "ACTIVO",
-      dias_gracia_offline_max: 30,
-      ultimo_contacto_servidor: new Date().toISOString(),
-      observaciones: "Licencia de prueba local",
-    };
-    return {
-      success: true,
-      valid: true,
-      license: demoLic,
-      message: "Modo de demostración autorizado con vigencia completa de 30 días.",
-    };
-  }
-
-  // 5. Validación Algorítmica de Clave de Instalador (para distribución offline con instalador)
-  // Formatos oficiales: CLI-BOD-XXXX, CLI-FSC-XXXX, POS-VE-XXXX, o prefijos autorizados CLI- y POS-
-  const isValidFormat =
-    /^CLI-(BOD|FSC|VE)-[A-Z0-9]{3,}$/i.test(cleanId) ||
-    /^POS-(BOD|FSC|VE)-[A-Z0-9]{3,}$/i.test(cleanId) ||
-    (cleanId.startsWith("CLI-") && cleanId.length >= 7) ||
-    (cleanId.startsWith("POS-") && cleanId.length >= 7);
-
-  if (isValidFormat) {
-    const isFiscal = cleanId.includes("FSC") || cleanId.includes("FISCAL");
-    const lic: RemoteClientLicense = {
-      cliente_id: cleanId,
-      nombre_negocio: "Nuevo Negocio",
-      rif_cedula: "J-00000000-0",
-      telefono_contacto: "",
-      edicion_contratada: isFiscal ? "fiscal" : "bodega",
-      cuota_mensual_usd: isFiscal ? 25 : 15,
-      monto_instalacion_usd: 50,
-      fecha_instalacion: new Date().toISOString().split("T")[0],
-      fecha_vencimiento_actual: getDefault30DaysExpiry(),
-      estado_remoto: "ACTIVO",
-      dias_gracia_offline_max: 30,
-      ultimo_contacto_servidor: new Date().toISOString(),
-      observaciones: "Licencia de cliente activada mediante instalador",
-    };
-    return {
-      success: true,
-      valid: true,
-      license: lic,
-      message: `¡Client ID reconocido y activado (${isFiscal ? "Edición Fiscal SENIAT" : "Edición Bodega y Mostrador"})! Periodo inicial de 30 días habilitado.`,
-    };
-  }
-
   return {
-    success: false,
+    success: !hadNetworkError,
     valid: false,
-    message: `No se encontró ninguna licencia activa con el código "${cleanId}". Por favor verifique el Client ID con su proveedor o genere una en el Panel de Licencias.`,
+    trustedNowMs,
+    message: hadNetworkError
+      ? "No se pudo conectar con Firebase para validar el Client ID. Verifique su conexión a internet e intente nuevamente."
+      : `El Client ID "${cleanId}" no existe en Firebase. Solicite al administrador que registre su código de licencia antes de activar el sistema.`,
   };
 }
