@@ -37,6 +37,7 @@ import {
   PagoMixtoItem,
   GlobalBillingConfig,
 } from "./types";
+import { roundQuantity } from "./utils/weightUtils";
 import {
   getStoredProducts,
   saveProducts,
@@ -82,6 +83,7 @@ import {
   saveFiados,
   roundCurrency,
   restoreFromDiskSnapshotIfNeeded,
+  startSqliteLiveSync,
   getStoredGlobalBillingConfig,
   getEffectiveMonthlyFeeUsd,
 } from "./mockDb";
@@ -886,7 +888,7 @@ export function App() {
     };
     silentSyncLicense();
 
-    // Auto-recuperación desde espejo en disco duro si la memoria del navegador fue limpiada accidentalmente
+    // Auto-recuperación y sincronización inicial desde la base de datos SQLite local (datos_locales/pos.db)
     restoreFromDiskSnapshotIfNeeded().then((restored) => {
       if (restored) {
         handleRestoreComplete();
@@ -894,9 +896,12 @@ export function App() {
         setAppEdition(restoredEdition);
         setActiveCtkTab(restoredEdition === "bodega" ? "bodega" : "pos");
         setShowInitialSetupModal(false);
-        showToast("🛡️ Datos restaurados automáticamente desde el respaldo espejo en disco duro.");
+        showToast("🗄️ Datos sincronizados automáticamente desde la base de datos SQLite local.");
       }
     });
+
+    // Sincronización en vivo entre múltiples cajas / PCs en la misma red local (LAN) vía SQLite
+    const stopSqliteLiveSync = startSqliteLiveSync(8000);
 
     // Sincronización en vivo entre múltiples ventanas/pestañas abiertas en la misma PC
     const handleExternalStorageSync = () => {
@@ -909,6 +914,7 @@ export function App() {
     window.addEventListener("online", handleOnlineReconnect);
     window.addEventListener("faraday:storage-external-sync", handleExternalStorageSync);
     return () => {
+      stopSqliteLiveSync();
       window.removeEventListener("online", handleOnlineReconnect);
       window.removeEventListener("faraday:storage-external-sync", handleExternalStorageSync);
     };
@@ -1117,29 +1123,30 @@ export function App() {
     let newPmp = currentPmp;
     let movementCost = currentPmp;
 
+    const cleanCantidad = roundQuantity(cantidad);
     if (tipo === "ENTRADA") {
       const compraUnit = costoCompra !== undefined && costoCompra > 0 ? costoCompra : target.precio_costo;
       movementCost = compraUnit;
-      newPmp = calcularPMP(target.stock_actual, currentPmp, cantidad, compraUnit);
-      newStock = target.stock_actual + cantidad;
+      newPmp = calcularPMP(target.stock_actual, currentPmp, cleanCantidad, compraUnit);
+      newStock = roundQuantity(target.stock_actual + cleanCantidad);
     } else if (tipo === "SALIDA") {
       // Regla de Oro Art. 177 LISLR: Prohibición expresa de existencias negativas
-      if (cantidad > target.stock_actual) {
+      if (cleanCantidad > target.stock_actual + 0.0001) {
         showToast(
-          `❌ Infracción Art. 177 LISLR: No se puede egresar ${cantidad} ${target.unidad_medida}. Stock disponible: ${target.stock_actual}.`
+          `❌ Infracción Art. 177 LISLR: No se puede egresar ${cleanCantidad} ${target.unidad_medida}. Stock disponible: ${target.stock_actual}.`
         );
         return;
       }
-      newStock = target.stock_actual - cantidad;
+      newStock = Math.max(0, roundQuantity(target.stock_actual - cleanCantidad));
       // En salidas, el PMP no se modifica
       newPmp = currentPmp;
       movementCost = currentPmp;
     } else if (tipo === "AJUSTE") {
-      if (cantidad < 0) {
+      if (cleanCantidad < 0) {
         showToast("❌ El saldo resultante no puede ser negativo según la normativa fiscal.");
         return;
       }
-      newStock = cantidad;
+      newStock = cleanCantidad;
       newPmp = currentPmp;
       movementCost = currentPmp;
     }
@@ -1373,19 +1380,21 @@ export function App() {
         items: items.map((it) => ({
           producto_id: it.producto.id,
           nombre: it.producto.nombre,
-          cantidad: it.cantidad,
+          cantidad: roundQuantity(it.cantidad),
           precio_unitario: roundCurrency(it.precio_unitario),
           subtotal: roundCurrency(it.subtotal),
           alicuota_iva: it.alicuota_iva,
           es_exento: it.alicuota_iva === 0,
           iva_monto_ves: roundCurrency(it.subtotal * (it.alicuota_iva / 100) * bcvRate),
+          unidad_medida: it.producto.unidad_medida,
         })),
       };
 
       // 3. Descontar inventario en tabla de productos y asentar en Kardex
       const productSoldMap = new Map<number, number>();
       items.forEach((it) => {
-        productSoldMap.set(it.producto.id, it.cantidad);
+        const prevQty = productSoldMap.get(it.producto.id) || 0;
+        productSoldMap.set(it.producto.id, roundQuantity(prevQty + it.cantidad));
       });
 
       const updatedProducts = products.map((p) => {
@@ -1393,7 +1402,7 @@ export function App() {
         if (soldQty) {
           return {
             ...p,
-            stock_actual: Math.max(0, Number((p.stock_actual - soldQty).toFixed(3))),
+            stock_actual: Math.max(0, roundQuantity(p.stock_actual - soldQty)),
           };
         }
         return p;
@@ -1403,14 +1412,15 @@ export function App() {
       const newKardexItems: Movimiento[] = items.map((it, idx) => {
         const p = products.find((prod) => prod.id === it.producto.id);
         const currentPmp = p?.costo_promedio_ponderado || p?.precio_costo || 0;
-        const resultingStock = Number(((p?.stock_actual || 0) - it.cantidad).toFixed(3));
+        const cleanQty = roundQuantity(it.cantidad);
+        const resultingStock = Math.max(0, roundQuantity((p?.stock_actual || 0) - cleanQty));
 
         return {
           id: movements.length + idx + 1,
           producto_id: it.producto.id,
           producto_nombre: it.producto.nombre,
           tipo: "SALIDA",
-          cantidad: it.cantidad,
+          cantidad: cleanQty,
           costo_unitario: currentPmp,
           costo_promedio_ponderado: currentPmp,
           stock_resultante: resultingStock,

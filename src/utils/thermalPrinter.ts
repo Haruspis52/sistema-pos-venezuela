@@ -1,5 +1,6 @@
 import { Venta } from "../types";
 import { getStoredNegocioConfig, getStoredEmisorFiscal } from "../mockDb";
+import { formatTicketQtyPrice, roundMoney } from "./weightUtils";
 
 export type ThermalPaperWidth = "58mm" | "80mm";
 
@@ -36,6 +37,7 @@ export interface ThermalTicketData {
     precioUnitarioUsd: number;
     subtotalUsd: number;
     alicuotaIva?: number;
+    unidadMedida?: string;
   }[];
   subtotalProductosUsd?: number;
   baseExentaVes?: number;
@@ -86,6 +88,7 @@ export function ventaToThermalTicketData(sale: Venta, fallbackBcvRate: number): 
       precioUnitarioUsd: it.precio_unitario,
       subtotalUsd: it.subtotal,
       alicuotaIva: it.alicuota_iva,
+      unidadMedida: it.unidad_medida,
     })),
     baseExentaVes: sale.base_exenta_ves,
     baseImponibleVes: sale.base_imponible_ves,
@@ -150,7 +153,12 @@ export function printThermalTicket(
 
   const itemsRowsHtml = data.items
     .map((it) => {
-      const subtotalVes = it.subtotalUsd * data.tasaBcv;
+      const subtotalVes = roundMoney(it.subtotalUsd * data.tasaBcv);
+      const qtyPriceText = formatTicketQtyPrice(
+        it.cantidad,
+        it.unidadMedida,
+        it.precioUnitarioUsd
+      );
       const taxTag =
         data.esFiscal && typeof it.alicuotaIva === "number"
           ? it.alicuotaIva > 0
@@ -162,7 +170,7 @@ export function printThermalTicket(
           <td colspan="3" class="item-name">${escapeHtml(it.nombre)}${taxTag}</td>
         </tr>
         <tr class="item-nums">
-          <td>${it.cantidad} x $${it.precioUnitarioUsd.toFixed(2)}</td>
+          <td>${escapeHtml(qtyPriceText)}</td>
           <td class="right">$${it.subtotalUsd.toFixed(2)}</td>
           <td class="right">Bs.${subtotalVes.toFixed(2)}</td>
         </tr>

@@ -65,6 +65,41 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
     fileName?: string;
   } | null>(null);
 
+  const [sqliteStatus, setSqliteStatus] = useState<{
+    engine: "node:sqlite" | "sql.js";
+    walEnabled: boolean;
+    relativePath: string;
+    fileSizeBytes: number;
+    revision: number;
+    updatedAt: string | null;
+    migratedFromJsonAt: string | null;
+    counts: {
+      productos: number;
+      categorias: number;
+      ventas: number;
+      kardex_movimientos: number;
+      fiados: number;
+      cierres_caja: number;
+      clientes: number;
+      kv_entries: number;
+    };
+  } | null>(null);
+  const [isDownloadingDb, setIsDownloadingDb] = useState(false);
+
+  const fetchSqliteStatus = async () => {
+    try {
+      const res = await fetch("/api/sqlite/status", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.success && data.status) {
+          setSqliteStatus(data.status);
+        }
+      }
+    } catch {
+      // Silencioso si no hay backend local conectado
+    }
+  };
+
   const fetchServerBackups = async () => {
     setIsLoadingFolderBackups(true);
     try {
@@ -89,6 +124,7 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
         setActiveTab("export");
       }
       fetchServerBackups();
+      fetchSqliteStatus();
     }
   }, [isOpen, activeTab, isCashier]);
 
@@ -177,6 +213,38 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
     } finally {
       setIsProcessing(false);
     }
+  };
+
+  const handleDownloadSqliteBinary = async () => {
+    setIsDownloadingDb(true);
+    try {
+      const res = await fetch("/api/sqlite/backup", { cache: "no-store" });
+      if (!res.ok) {
+        throw new Error(`El servidor respondió HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const dateStr = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `FaradayPOS_SQLite_${dateStr}.db`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast("✅ Base de datos SQLite (.db) descargada correctamente.");
+      fetchSqliteStatus();
+    } catch (err: any) {
+      showToast(`❌ No se pudo descargar pos.db: ${err?.message || "Error de conexión"}`);
+    } finally {
+      setIsDownloadingDb(false);
+    }
+  };
+
+  const formatBytes = (bytes: number): string => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return "0 KB";
+    if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
   };
 
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -361,14 +429,68 @@ export const BackupRestoreModal: React.FC<BackupRestoreModalProps> = ({
                 </div>
               </div>
 
-              <div className="bg-[#161822] border border-slate-800 rounded-2xl p-4 space-y-2 text-xs text-slate-300">
-                <div className="flex items-center gap-2 text-blue-400 font-bold">
-                  <Database className="w-4 h-4" />
-                  <span>Compatibilidad Total & Almacenamiento Local:</span>
+              <div className="bg-[#161822] border border-slate-800 rounded-2xl p-4 space-y-3 text-xs text-slate-300">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-emerald-400 font-bold">
+                    <Database className="w-4 h-4" />
+                    <span>Base de Datos Local SQLite Activa</span>
+                  </div>
+                  {sqliteStatus ? (
+                    <span className="text-[10px] font-mono font-bold text-emerald-300 bg-emerald-950/70 border border-emerald-700/50 px-2 py-0.5 rounded">
+                      {sqliteStatus.engine === "node:sqlite"
+                        ? sqliteStatus.walEnabled
+                          ? "SQLite Nativo • WAL"
+                          : "SQLite Nativo"
+                        : "SQLite WASM (sql.js)"}
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-mono text-slate-400">
+                      Conectando motor local...
+                    </span>
+                  )}
                 </div>
-                <p className="text-slate-400 leading-relaxed text-[11px]">
-                  El archivo generado en formato JSON estructurado contiene marcas de tiempo ISO, verificación de integridad (Checksum) y es 100% compatible con la carpeta local del servidor (<code>/backups/</code>).
-                </p>
+
+                {sqliteStatus ? (
+                  <>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center tabular-nums">
+                      <div className="bg-[#10121a] border border-slate-800/80 rounded-xl p-2">
+                        <div className="text-sm font-bold text-white">{sqliteStatus.counts.productos}</div>
+                        <div className="text-[10px] text-slate-400">Productos</div>
+                      </div>
+                      <div className="bg-[#10121a] border border-slate-800/80 rounded-xl p-2">
+                        <div className="text-sm font-bold text-white">{sqliteStatus.counts.ventas}</div>
+                        <div className="text-[10px] text-slate-400">Ventas</div>
+                      </div>
+                      <div className="bg-[#10121a] border border-slate-800/80 rounded-xl p-2">
+                        <div className="text-sm font-bold text-white">{sqliteStatus.counts.kardex_movimientos}</div>
+                        <div className="text-[10px] text-slate-400">Kardex</div>
+                      </div>
+                      <div className="bg-[#10121a] border border-slate-800/80 rounded-xl p-2">
+                        <div className="text-sm font-bold text-white">{formatBytes(sqliteStatus.fileSizeBytes)}</div>
+                        <div className="text-[10px] text-slate-400">Rev #{sqliteStatus.revision}</div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pt-1">
+                      <p className="text-slate-400 leading-relaxed text-[11px]">
+                        Archivo real: <code className="text-slate-200">{sqliteStatus.relativePath}</code> — protegido con transacciones atómicas contra apagones y sincronización LAN en vivo.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleDownloadSqliteBinary}
+                        disabled={isDownloadingDb || isProcessing}
+                        className="shrink-0 py-2 px-3.5 bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/40 font-bold text-[11px] rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Database className="w-3.5 h-3.5" />
+                        <span>{isDownloadingDb ? "Exportando..." : "Descargar SQLite (.db)"}</span>
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <p className="text-slate-400 leading-relaxed text-[11px]">
+                    El archivo generado en formato JSON estructurado contiene marcas de tiempo ISO, verificación de integridad (Checksum) y es 100% compatible con la carpeta local del servidor (<code>/backups/</code>).
+                  </p>
+                )}
               </div>
 
               {saveToFolderResult && (

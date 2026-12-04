@@ -35,6 +35,14 @@ import {
 } from "../utils/thermalPrinter";
 import { calculateFiscalTotals } from "../utils/fiscalCalculator";
 import {
+  formatQuantity,
+  isBulkUnit,
+  isProductSoldByWeight,
+  roundMoney,
+  roundQuantity,
+} from "../utils/weightUtils";
+import { WeightQuantityModal } from "./WeightQuantityModal";
+import {
   useResizableColumns,
   ColumnResizeHandle,
   ColumnConfiguratorToolbar,
@@ -63,6 +71,7 @@ import {
   Barcode,
   Zap,
   Layers,
+  Scale,
   ArrowRight,
 } from "lucide-react";
 
@@ -130,6 +139,13 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
   const [thermalPaperWidth, setThermalPaperWidth] = useState<ThermalPaperWidth>(() =>
     getStoredThermalPaperWidth()
   );
+  const [weightModalState, setWeightModalState] = useState<{
+    product: Producto;
+    isEditingExisting: boolean;
+    initialQuantity?: number;
+  } | null>(null);
+  const [editingCartProdId, setEditingCartProdId] = useState<number | null>(null);
+  const [editingCartQtyText, setEditingCartQtyText] = useState<string>("");
 
   const handleSelectThermalWidth = (w: ThermalPaperWidth) => {
     setThermalPaperWidth(w);
@@ -248,18 +264,32 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
     }
   }, [paymentMethod, tenderedAmount, fiscalTotals, mixtoUsdInput]);
 
-  // Stock check strictly forbidding negative inventory (LISLR Art. 177)
-  const handleAddToCart = (product: Producto) => {
+  // Helper atómico con redondeo de 3 decimales y validación LISLR Art. 177
+  const commitProductQuantityToCart = (
+    product: Producto,
+    qty: number,
+    replaceExisting = false
+  ): boolean => {
     setStockError(null);
+    const cleanQty = roundQuantity(qty);
+    if (cleanQty <= 0) {
+      if (replaceExisting) {
+        handleRemoveItem(product.id);
+      }
+      return false;
+    }
+
     const existingInCart = cart.find((item) => item.producto.id === product.id);
     const currentQtyInCart = existingInCart ? existingInCart.cantidad : 0;
-    const newRequestedQty = currentQtyInCart + 1;
+    const newRequestedQty = replaceExisting
+      ? cleanQty
+      : roundQuantity(currentQtyInCart + cleanQty);
 
     // Validación estricta Art. 177 Reglamento LISLR: Stock_Disponible - Cantidad < 0
-    if (newRequestedQty > product.stock_actual) {
-      const msg = `⚠️ Infracción Art. 177 Reglamento LISLR: Prohibición de existencias negativas. No se puede facturar '${product.nombre}' (Existencia actual: ${product.stock_actual} ${product.unidad_medida}, solicitada: ${newRequestedQty}).`;
+    if (newRequestedQty > product.stock_actual + 0.0001) {
+      const msg = `⚠️ Infracción Art. 177 Reglamento LISLR: Prohibición de existencias negativas. No se puede facturar '${product.nombre}' (Existencia actual: ${formatQuantity(product.stock_actual, product.unidad_medida, { includeUnit: true })}, solicitada: ${formatQuantity(newRequestedQty, product.unidad_medida, { includeUnit: true })}).`;
       setStockError(msg);
-      return;
+      return false;
     }
 
     setCart((prev) => {
@@ -270,7 +300,7 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
             ? {
                 ...item,
                 cantidad: newRequestedQty,
-                subtotal: Math.round(newRequestedQty * item.precio_unitario * 100) / 100,
+                subtotal: roundMoney(newRequestedQty * item.precio_unitario),
               }
             : item
         );
@@ -279,9 +309,9 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
           ...prev,
           {
             producto: product,
-            cantidad: 1,
+            cantidad: newRequestedQty,
             precio_unitario: product.precio_venta,
-            subtotal: product.precio_venta,
+            subtotal: roundMoney(newRequestedQty * product.precio_venta),
             alicuota_iva: product.alicuota_iva,
             es_exento: product.alicuota_iva === 0,
           },
@@ -289,6 +319,30 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
       }
     });
     setSearchQuery("");
+    return true;
+  };
+
+  // Stock check strictly forbidding negative inventory (LISLR Art. 177)
+  const handleAddToCart = (product: Producto) => {
+    setStockError(null);
+    if (product.stock_actual <= 0) {
+      setStockError(
+        `⚠️ Infracción Art. 177 Reglamento LISLR: '${product.nombre}' no tiene existencias disponibles en almacén.`
+      );
+      return;
+    }
+
+    // Si es un producto configurado por peso / granel, abrir calculadora rápida de peso y monto ($ / Bs)
+    if (isProductSoldByWeight(product)) {
+      setSearchQuery("");
+      setWeightModalState({
+        product,
+        isEditingExisting: false,
+      });
+      return;
+    }
+
+    commitProductQuantityToCart(product, 1, false);
   };
 
   const handleUpdateQuantity = (prodId: number, delta: number) => {
@@ -296,16 +350,16 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
     const itemInCart = cart.find((item) => item.producto.id === prodId);
     if (!itemInCart) return;
 
-    const newQty = itemInCart.cantidad + delta;
+    const newQty = roundQuantity(itemInCart.cantidad + delta);
     if (newQty <= 0) {
       handleRemoveItem(prodId);
       return;
     }
 
     // Regla de no existencia negativa
-    if (newQty > itemInCart.producto.stock_actual) {
+    if (newQty > itemInCart.producto.stock_actual + 0.0001) {
       setStockError(
-        `⚠️ Infracción Art. 177 LISLR: Existencia insuficiente para '${itemInCart.producto.nombre}'. Stock disponible: ${itemInCart.producto.stock_actual}.`
+        `⚠️ Infracción Art. 177 LISLR: Existencia insuficiente para '${itemInCart.producto.nombre}'. Stock disponible: ${formatQuantity(itemInCart.producto.stock_actual, itemInCart.producto.unidad_medida, { includeUnit: true })}.`
       );
       return;
     }
@@ -316,11 +370,23 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
           ? {
               ...item,
               cantidad: newQty,
-              subtotal: Math.round(newQty * item.precio_unitario * 100) / 100,
+              subtotal: roundMoney(newQty * item.precio_unitario),
             }
           : item
       )
     );
+  };
+
+  const handleCommitInlineQty = (item: CartItem, rawText: string) => {
+    setEditingCartProdId(null);
+    const cleaned = rawText.trim().replace(",", ".");
+    if (!cleaned) return;
+    const parsed = parseFloat(cleaned);
+    if (!Number.isFinite(parsed) || parsed <= 0) {
+      handleRemoveItem(item.producto.id);
+      return;
+    }
+    commitProductQuantityToCart(item.producto, parsed, true);
   };
 
   const handleRemoveItem = (prodId: number) => {
@@ -334,16 +400,20 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
     setStockError(null);
   };
 
-  // Global Hardware Barcode Scanner Listener with O(1) Map lookup
-  const { lastScannedProduct, findProductByCode } = useHardwareBarcodeScanner({
+  // Global Hardware Barcode Scanner Listener with O(1) Map lookup + EAN-13 Scale Labels
+  const { lastScannedProduct, findProductByCode, findScaleBarcodeMatch } = useHardwareBarcodeScanner({
     products,
     enabled:
       !showTicketModal &&
       !showWizarPosModal &&
       !showWizarPosConfigModal &&
-      !showDigitalPrinterModal,
+      !showDigitalPrinterModal &&
+      !weightModalState,
     onScanMatch: (found) => {
       handleAddToCart(found);
+    },
+    onScaleScanMatch: (scaleRes) => {
+      commitProductQuantityToCart(scaleRes.product, scaleRes.quantity, false);
     },
     onScanNotFound: (scannedCode) => {
       setStockError(`⚠️ Producto no encontrado para el código escaneado: "${scannedCode}"`);
@@ -355,7 +425,14 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
       const exactMatch = findProductByCode(searchQuery);
       if (exactMatch) {
         handleAddToCart(exactMatch);
-      } else if (searchResults.length > 0) {
+        return;
+      }
+      const scaleMatch = findScaleBarcodeMatch(searchQuery);
+      if (scaleMatch) {
+        commitProductQuantityToCart(scaleMatch.product, scaleMatch.quantity, false);
+        return;
+      }
+      if (searchResults.length > 0) {
         handleAddToCart(searchResults[0]);
       }
     }
@@ -761,7 +838,7 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
                     >
                       {p.alicuota_iva === 0 ? "EXENTO (E)" : "IVA 16% (G)"}
                     </span>
-                    <span className="text-slate-400 text-[11px]">
+                    <span className="text-slate-400 text-[11px] font-mono tabular-nums">
                       Stock:{" "}
                       <strong
                         className={
@@ -770,14 +847,18 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
                             : "text-emerald-400"
                         }
                       >
-                        {p.stock_actual}
+                        {formatQuantity(p.stock_actual, p.unidad_medida, { includeUnit: true })}
                       </strong>
+                      {isProductSoldByWeight(p) && (
+                        <span className="ml-1.5 text-blue-300 font-sans">· Por peso</span>
+                      )}
                     </span>
                   </div>
                   <div className="flex items-center gap-3">
                     <div className="text-right">
                       <div className="font-mono font-bold text-emerald-400 text-xs">
                         ${p.precio_venta.toFixed(2)}
+                        {isProductSoldByWeight(p) ? `/${p.unidad_medida || "Kg"}` : ""}
                       </div>
                       <div className="font-mono text-[10px] text-amber-400">
                         Bs. {(p.precio_venta * bcvRate).toFixed(2)}
@@ -933,8 +1014,10 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
                   </tr>
                 ) : (
                   cart.map((item, index) => {
-                    const subtotalVes = item.subtotal * bcvRate;
-                    const unitVes = item.precio_unitario * bcvRate;
+                    const subtotalVes = roundMoney(item.subtotal * bcvRate);
+                    const unitVes = roundMoney(item.precio_unitario * bcvRate);
+                    const isBulkItem = isProductSoldByWeight(item.producto);
+                    const isEditingInline = editingCartProdId === item.producto.id;
                     return (
                       <tr key={item.producto.id} className="hover:bg-slate-800/30">
                         <td data-col="idx" className="py-2 px-3 text-center text-slate-500 font-mono text-[11px]">
@@ -942,8 +1025,9 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
                         </td>
                         <td data-col="articulo" className="py-2 px-3 truncate">
                           <span className="font-semibold text-white block truncate">{item.producto.nombre}</span>
-                          <span className="text-[10px] text-slate-500 font-mono">
-                            Stock disp: {item.producto.stock_actual}
+                          <span className="text-[10px] text-slate-400 font-mono tabular-nums">
+                            Stock disp: {formatQuantity(item.producto.stock_actual, item.producto.unidad_medida, { includeUnit: true })}
+                            {isBulkItem ? " · Granel" : ""}
                           </span>
                         </td>
                         <td data-col="alic" className="py-2 px-2 text-center">
@@ -957,36 +1041,91 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
                             {item.alicuota_iva === 0 ? "E (0%)" : "G (16%)"}
                           </span>
                         </td>
-                        <td data-col="unit_usd" className="py-2 px-3 text-right font-mono text-slate-300 text-xs">
+                        <td data-col="unit_usd" className="py-2 px-3 text-right font-mono tabular-nums text-slate-300 text-xs">
                           ${item.precio_unitario.toFixed(2)}
+                          {isBulkItem ? `/${item.producto.unidad_medida || "Kg"}` : ""}
                         </td>
-                        <td data-col="unit_ves" className="py-2 px-3 text-right font-mono text-amber-300/80 text-xs">
+                        <td data-col="unit_ves" className="py-2 px-3 text-right font-mono tabular-nums text-amber-300/80 text-xs">
                           Bs. {unitVes.toFixed(2)}
                         </td>
                         <td data-col="cant" className="py-2 px-3 text-center">
-                          <div className="inline-flex items-center border border-slate-700 rounded-lg bg-[#12141a]">
+                          {isBulkItem ? (
                             <button
-                              onClick={() => handleUpdateQuantity(item.producto.id, -1)}
-                              className="p-1 hover:bg-slate-800 text-slate-400 hover:text-white rounded-l transition-colors"
+                              type="button"
+                              onClick={() =>
+                                setWeightModalState({
+                                  product: item.producto,
+                                  isEditingExisting: true,
+                                  initialQuantity: item.cantidad,
+                                })
+                              }
+                              title="Clic para modificar peso o calcular por monto ($ / Bs)"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-blue-500/40 bg-blue-950/40 hover:bg-blue-900/50 text-white font-mono tabular-nums font-bold text-xs transition-colors cursor-pointer whitespace-nowrap"
                             >
-                              <Minus className="w-3 h-3" />
+                              <Scale className="w-3 h-3 text-blue-400 shrink-0" />
+                              <span>
+                                {formatQuantity(item.cantidad, item.producto.unidad_medida, {
+                                  includeUnit: true,
+                                  forceDecimalsForBulk: true,
+                                })}
+                              </span>
                             </button>
-                            <span className="px-2 font-mono font-bold text-white text-xs">
-                              {item.cantidad}
-                            </span>
-                            <button
-                              onClick={() => handleUpdateQuantity(item.producto.id, 1)}
-                              className="p-1 hover:bg-slate-800 text-slate-400 hover:text-white rounded-r transition-colors"
-                              title="Aumentar cantidad (Valida existencias LISLR Art. 177)"
-                            >
-                              <Plus className="w-3 h-3" />
-                            </button>
-                          </div>
+                          ) : (
+                            <div className="inline-flex items-center border border-slate-700 rounded-lg bg-[#12141a]">
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateQuantity(item.producto.id, -1)}
+                                className="p-1 hover:bg-slate-800 text-slate-400 hover:text-white rounded-l transition-colors cursor-pointer"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              {isEditingInline ? (
+                                <input
+                                  type="number"
+                                  step="any"
+                                  min="0.001"
+                                  autoFocus
+                                  value={editingCartQtyText}
+                                  onChange={(e) => setEditingCartQtyText(e.target.value)}
+                                  onBlur={() => handleCommitInlineQty(item, editingCartQtyText)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      handleCommitInlineQty(item, editingCartQtyText);
+                                    } else if (e.key === "Escape") {
+                                      setEditingCartProdId(null);
+                                    }
+                                  }}
+                                  className="w-14 px-1 py-0.5 text-center font-mono tabular-nums font-bold text-white text-xs bg-[#0d1016] focus:outline-none"
+                                />
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingCartProdId(item.producto.id);
+                                    setEditingCartQtyText(String(item.cantidad));
+                                  }}
+                                  title="Clic para escribir cantidad exacta (soporta hasta 3 decimales)"
+                                  className="px-2 py-0.5 font-mono tabular-nums font-bold text-white text-xs hover:text-blue-300 cursor-text"
+                                >
+                                  {formatQuantity(item.cantidad, item.producto.unidad_medida)}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleUpdateQuantity(item.producto.id, 1)}
+                                className="p-1 hover:bg-slate-800 text-slate-400 hover:text-white rounded-r transition-colors cursor-pointer"
+                                title="Aumentar cantidad (Valida existencias LISLR Art. 177)"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                            </div>
+                          )}
                         </td>
-                        <td data-col="total_usd" className="py-2 px-3 text-right font-mono font-bold text-emerald-400 text-xs">
+                        <td data-col="total_usd" className="py-2 px-3 text-right font-mono tabular-nums font-bold text-emerald-400 text-xs">
                           ${item.subtotal.toFixed(2)}
                         </td>
-                        <td data-col="total_ves" className="py-2 px-3 text-right font-mono font-bold text-amber-300 text-xs">
+                        <td data-col="total_ves" className="py-2 px-3 text-right font-mono tabular-nums font-bold text-amber-300 text-xs">
                           Bs. {subtotalVes.toFixed(2)}
                         </td>
                         <td data-col="quitar" className="py-2 px-2 text-center">
@@ -1603,8 +1742,8 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
               <div className="border-b border-dashed border-gray-400 my-1"></div>
 
               {/* Header table */}
-              <div className="flex justify-between font-bold text-[10px]">
-                <span className="w-10">CANT</span>
+              <div className="flex justify-between gap-1 font-bold text-[10px]">
+                <span className="w-16 shrink-0">CANT</span>
                 <span className="flex-1">DESCRIPCION</span>
                 <span className="w-12 text-right">P.U.($)</span>
                 <span className="w-14 text-right">TOTAL(Bs.)</span>
@@ -1614,13 +1753,18 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
 
               {/* Items */}
               {completedSale.items.map((it, idx) => {
-                const subVes = it.subtotal * completedSale.tasa_bcv;
+                const subVes = roundMoney(it.subtotal * completedSale.tasa_bcv);
+                const isBulk = isBulkUnit(it.unidad_medida);
+                const qtyDisplay = formatQuantity(it.cantidad, it.unidad_medida, {
+                  includeUnit: isBulk,
+                  forceDecimalsForBulk: isBulk,
+                });
                 return (
-                  <div key={idx} className="flex justify-between text-[10px]">
-                    <span className="w-10 font-bold">{it.cantidad.toFixed(2)}</span>
+                  <div key={idx} className="flex justify-between gap-1 text-[10px]">
+                    <span className="w-16 font-bold shrink-0 tabular-nums">{qtyDisplay}</span>
                     <span className="flex-1 truncate">{it.nombre}</span>
-                    <span className="w-12 text-right">${it.precio_unitario.toFixed(2)}</span>
-                    <span className="w-14 text-right font-bold">{subVes.toFixed(2)}</span>
+                    <span className="w-12 text-right tabular-nums">${it.precio_unitario.toFixed(2)}</span>
+                    <span className="w-14 text-right font-bold tabular-nums">{subVes.toFixed(2)}</span>
                     <span className="w-6 text-right font-bold">
                       {it.es_exento ? "(E)" : "(G)"}
                     </span>
@@ -1872,6 +2016,32 @@ export const PosView: React.FC<PosViewProps> = React.memo(({
             }}
           />
         )}
+        {/* Calculadora Rápida de Peso / Granel y Monto ($ / Bs) */}
+        <WeightQuantityModal
+          isOpen={Boolean(weightModalState)}
+          product={weightModalState?.product || null}
+          bcvRate={bcvRate}
+          initialQuantity={weightModalState?.initialQuantity}
+          existingCartQuantity={
+            weightModalState && !weightModalState.isEditingExisting
+              ? cart.find((c) => c.producto.id === weightModalState.product.id)?.cantidad || 0
+              : 0
+          }
+          isEditingExisting={Boolean(weightModalState?.isEditingExisting)}
+          theme="dark"
+          onConfirm={(qty) => {
+            if (!weightModalState) return;
+            const ok = commitProductQuantityToCart(
+              weightModalState.product,
+              qty,
+              weightModalState.isEditingExisting
+            );
+            if (ok) {
+              setWeightModalState(null);
+            }
+          }}
+          onCancel={() => setWeightModalState(null)}
+        />
       </Suspense>
     </div>
     </div>

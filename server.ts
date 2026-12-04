@@ -8,6 +8,7 @@ import dotenv from "dotenv";
 import JSZip from "jszip";
 import { GoogleGenAI, Type } from "@google/genai";
 import { APP_VERSION, RELEASE_DATE, CURRENT_VERSION_INFO, DEFAULT_GITHUB_REPO } from "./src/version.ts";
+import { initSqliteDatabase, PosSqliteDatabase } from "./src/server/sqliteDatabase.ts";
 
 dotenv.config();
 
@@ -344,34 +345,61 @@ async function startServer() {
   });
 
   // ===========================================================================
-  // RESPALDO ESPEJO AUTOMÁTICO EN DISCO DURO (datos_locales/db_snapshot.json)
-  // Protege contra el límite de 5MB de localStorage, limpiezas de navegador y apagones
+  // BASE DE DATOS LOCAL SQLITE (datos_locales/pos.db)
+  // Transacciones atómicas ACID, modo WAL anti-apagones, sincronización LAN y
+  // migración automática desde el respaldo legado db_snapshot.json
   // ===========================================================================
   const localDataDir = path.join(process.cwd(), "datos_locales");
-  const snapshotFilePath = path.join(localDataDir, "db_snapshot.json");
-  const snapshotTmpPath = path.join(localDataDir, "db_snapshot.json.tmp");
-  let snapshotWriteChain: Promise<void> = Promise.resolve();
+  const legacySnapshotPath = path.join(localDataDir, "db_snapshot.json");
+  const legacySnapshotTmpPath = path.join(localDataDir, "db_snapshot.json.tmp");
+  let sqliteDb: PosSqliteDatabase | null = null;
+  let sqliteWriteChain: Promise<void> = Promise.resolve();
+
+  try {
+    sqliteDb = await initSqliteDatabase({ dataDir: localDataDir });
+    console.log(
+      `[SQLite] Base de datos lista: ${sqliteDb.dbPath} (motor: ${sqliteDb.engine}${sqliteDb.walEnabled ? ", WAL activo" : ""})`
+    );
+  } catch (err: any) {
+    console.error("[SQLite] Error crítico inicializando pos.db:", err?.message || err);
+  }
+
+  const closeSqliteCleanly = () => {
+    try {
+      if (sqliteDb) {
+        sqliteDb.close();
+        sqliteDb = null;
+      }
+    } catch {}
+  };
+
+  process.once("SIGINT", () => {
+    closeSqliteCleanly();
+    process.exit(0);
+  });
+  process.once("SIGTERM", () => {
+    closeSqliteCleanly();
+    process.exit(0);
+  });
 
   app.get("/api/storage/snapshot", async (_req, res) => {
     try {
-      await snapshotWriteChain.catch(() => {});
-      if (!fs.existsSync(snapshotFilePath)) {
-        return res.json({ success: true, found: false });
+      await sqliteWriteChain.catch(() => {});
+      if (!sqliteDb) {
+        return res.status(503).json({ success: false, found: false, error: "SQLite no disponible" });
       }
-      const raw = await fs.promises.readFile(snapshotFilePath, "utf-8");
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed.keys === "object" && parsed.keys !== null) {
-        return res.json({
-          success: true,
-          found: true,
-          keys: parsed.keys,
-          updatedAt: parsed.updatedAt || null,
-        });
-      }
-      return res.json({ success: true, found: false });
+      const result = sqliteDb.getAllKeys();
+      return res.json({
+        success: true,
+        found: result.found,
+        keys: result.keys,
+        revision: result.revision,
+        updatedAt: result.updatedAt,
+        engine: result.engine,
+      });
     } catch (err: any) {
-      console.warn("[StorageMirror] Error leyendo snapshot local:", err?.message || err);
-      return res.json({ success: false, found: false });
+      console.warn("[SQLite] Error leyendo snapshot local:", err?.message || err);
+      return res.status(500).json({ success: false, found: false });
     }
   });
 
@@ -381,56 +409,132 @@ async function startServer() {
       if (!keys || typeof keys !== "object" || Array.isArray(keys)) {
         return res.status(400).json({ success: false, error: "Payload inválido" });
       }
+      if (!sqliteDb) {
+        return res.status(503).json({ success: false, error: "SQLite no disponible" });
+      }
 
-      const updatedAt = new Date().toISOString();
-      // JSON compacto (sin indentación) reduce ~40% el tamaño en disco y el tiempo de serialización
-      const payload = JSON.stringify({
-        version: getLiveAppVersion(),
-        updatedAt,
-        keys,
-      });
+      // Validar que todos los valores sean strings antes de abrir transacción
+      const sanitizedKeys: Record<string, string> = {};
+      for (const [k, v] of Object.entries(keys as Record<string, unknown>)) {
+        if (typeof v === "string") {
+          sanitizedKeys[k] = v;
+        }
+      }
 
-      // Cola de escritura asíncrona atómica para no bloquear el hilo de Node.js ni colisionar en .tmp
-      const writeJob = snapshotWriteChain
+      let writeResult = { revision: 0, updatedAt: new Date().toISOString(), keysSaved: 0 };
+      const writeJob = sqliteWriteChain
         .catch(() => {})
         .then(async () => {
-          await fs.promises.mkdir(localDataDir, { recursive: true });
-          await fs.promises.writeFile(snapshotTmpPath, payload, "utf-8");
-          await fs.promises.rename(snapshotTmpPath, snapshotFilePath);
+          if (!sqliteDb) throw new Error("SQLite cerrado");
+          writeResult = sqliteDb.saveKeys(sanitizedKeys);
         });
-      snapshotWriteChain = writeJob;
+      sqliteWriteChain = writeJob;
       await writeJob;
 
       return res.json({
         success: true,
-        updatedAt,
+        revision: writeResult.revision,
+        updatedAt: writeResult.updatedAt,
+        keysSaved: writeResult.keysSaved,
+        engine: sqliteDb.engine,
       });
     } catch (err: any) {
-      console.warn("[StorageMirror] Error guardando snapshot en disco:", err?.message || err);
+      console.warn("[SQLite] Error guardando datos en pos.db:", err?.message || err);
       return res.status(500).json({
         success: false,
-        error: err?.message || "No se pudo escribir el snapshot en disco",
+        error: err?.message || "No se pudo escribir en SQLite",
       });
     }
   });
 
   app.delete("/api/storage/snapshot", async (_req, res) => {
     try {
-      const deleteJob = snapshotWriteChain
+      let clearResult = { revision: 0, updatedAt: new Date().toISOString() };
+      const deleteJob = sqliteWriteChain
         .catch(() => {})
         .then(async () => {
-          for (const target of [snapshotFilePath, snapshotTmpPath]) {
+          if (sqliteDb) {
+            clearResult = sqliteDb.clearAllData();
+          }
+          for (const target of [legacySnapshotPath, legacySnapshotTmpPath]) {
             if (fs.existsSync(target)) {
               await fs.promises.unlink(target);
             }
           }
         });
-      snapshotWriteChain = deleteJob;
+      sqliteWriteChain = deleteJob;
       await deleteJob;
-      return res.json({ success: true });
+      return res.json({
+        success: true,
+        revision: clearResult.revision,
+        updatedAt: clearResult.updatedAt,
+      });
     } catch (err: any) {
-      console.warn("[StorageMirror] Error eliminando snapshot en disco:", err?.message || err);
-      return res.status(500).json({ success: false, error: err?.message || "No se pudo eliminar el snapshot" });
+      console.warn("[SQLite] Error limpiando base de datos local:", err?.message || err);
+      return res.status(500).json({ success: false, error: err?.message || "No se pudo limpiar SQLite" });
+    }
+  });
+
+  // Consulta ultraligera de revisión para sincronización en vivo entre varias cajas en red local (LAN)
+  app.get("/api/sqlite/revision", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    if (!sqliteDb) {
+      return res.status(503).json({ success: false, revision: 0 });
+    }
+    const rev = sqliteDb.getRevision();
+    return res.json({
+      success: true,
+      revision: rev.revision,
+      updatedAt: rev.updatedAt,
+      engine: rev.engine,
+    });
+  });
+
+  // Diagnóstico y estadísticas de la base de datos SQLite local
+  app.get("/api/sqlite/status", async (_req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      await sqliteWriteChain.catch(() => {});
+      if (!sqliteDb) {
+        return res.status(503).json({ success: false, error: "SQLite no disponible" });
+      }
+      const rawStatus = sqliteDb.getStatus();
+      const safeFileName = path.basename(rawStatus.dbPath || "pos.db");
+      return res.json({
+        success: true,
+        status: {
+          engine: rawStatus.engine,
+          walEnabled: rawStatus.walEnabled,
+          relativePath: `datos_locales/${safeFileName}`,
+          fileSizeBytes: rawStatus.fileSizeBytes,
+          revision: rawStatus.revision,
+          updatedAt: rawStatus.updatedAt,
+          migratedFromJsonAt: rawStatus.migratedFromJsonAt,
+          counts: rawStatus.counts,
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || "Error consultando estado SQLite" });
+    }
+  });
+
+  // Descarga directa de una copia binaria íntegra de datos_locales/pos.db (con checkpoint WAL previo)
+  app.get("/api/sqlite/backup", async (_req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store");
+      await sqliteWriteChain.catch(() => {});
+      if (!sqliteDb) {
+        return res.status(503).json({ success: false, error: "SQLite no disponible" });
+      }
+      const buffer = sqliteDb.exportBinaryBuffer();
+      const dateTag = new Date().toISOString().slice(0, 10);
+      res.setHeader("Content-Type", "application/x-sqlite3");
+      res.setHeader("Content-Disposition", `attachment; filename="FaradayPOS_SQLite_${dateTag}.db"`);
+      res.setHeader("Content-Length", String(buffer.length));
+      return res.send(buffer);
+    } catch (err: any) {
+      console.warn("[SQLite] Error exportando copia .db:", err?.message || err);
+      return res.status(500).json({ success: false, error: err?.message || "No se pudo exportar pos.db" });
     }
   });
 
@@ -459,6 +563,7 @@ async function startServer() {
 
     console.log("\n[FaradayPOS] Orden de apagado recibida desde el programa. Cerrando servidor local en puerto 3000...");
     setTimeout(async () => {
+      closeSqliteCleanly();
       try {
         if (viteServer) {
           await viteServer.close();

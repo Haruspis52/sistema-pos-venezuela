@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useDeferredValue } from "react";
 import { Movimiento, Producto } from "../types";
 import { calcularPMP } from "../mockDb";
+import { formatQuantity } from "../utils/weightUtils";
 import {
   ArrowDownLeft,
   ArrowUpRight,
@@ -381,25 +382,35 @@ export const MovementsView: React.FC<MovementsViewProps> = ({
                     <td data-col="producto" className="py-2 px-2.5 font-semibold text-white truncate">
                       {m.producto_nombre || "Producto #" + m.producto_id}
                     </td>
-                    <td data-col="cantidad" className="py-2 px-2.5 text-center font-mono font-bold text-slate-200">
-                      {m.tipo === "SALIDA" ? `-${m.cantidad}` : `+${m.cantidad}`}
+                    <td data-col="cantidad" className="py-2 px-2.5 text-center font-mono tabular-nums font-bold text-slate-200">
+                      {(() => {
+                        const prodUnit = products.find((p) => p.id === m.producto_id)?.unidad_medida;
+                        const formatted = formatQuantity(m.cantidad, prodUnit, { includeUnit: Boolean(prodUnit) });
+                        return m.tipo === "SALIDA" ? `-${formatted}` : `+${formatted}`;
+                      })()}
                     </td>
-                    <td data-col="costo" className="py-2 px-2.5 text-right font-mono text-slate-300">
+                    <td data-col="costo" className="py-2 px-2.5 text-right font-mono tabular-nums text-slate-300">
                       {m.costo_unitario !== undefined && m.costo_unitario > 0 ? (
                         `$${m.costo_unitario.toFixed(2)}`
                       ) : (
                         <span className="text-slate-600">-</span>
                       )}
                     </td>
-                    <td data-col="pmp" className="py-2 px-2.5 text-right font-mono text-amber-300 font-medium">
+                    <td data-col="pmp" className="py-2 px-2.5 text-right font-mono tabular-nums text-amber-300 font-medium">
                       {m.costo_promedio_ponderado !== undefined && m.costo_promedio_ponderado > 0 ? (
                         `$${m.costo_promedio_ponderado.toFixed(2)}`
                       ) : (
                         <span className="text-slate-600">-</span>
                       )}
                     </td>
-                    <td data-col="existencia" className="py-2 px-2.5 text-center font-mono font-bold text-emerald-400">
-                      {m.stock_resultante !== undefined ? m.stock_resultante : "-"}
+                    <td data-col="existencia" className="py-2 px-2.5 text-center font-mono tabular-nums font-bold text-emerald-400">
+                      {m.stock_resultante !== undefined
+                        ? formatQuantity(
+                            m.stock_resultante,
+                            products.find((p) => p.id === m.producto_id)?.unidad_medida,
+                            { includeUnit: true }
+                          )
+                        : "-"}
                     </td>
                     <td data-col="motivo" className="py-2 px-2.5 text-slate-400 truncate">
                       {m.motivo}

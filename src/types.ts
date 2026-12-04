@@ -21,6 +21,7 @@ export interface Producto {
   precio_venta: number; // Precio base en USD
   alicuota_iva: TipoAlicuotaIva; // 16% o 0% (Exento)
   unidad_medida: string;
+  venta_por_peso?: boolean; // Habilita calculadora de peso / granel y venta por monto ($ / Bs)
   fecha_registro?: string;
   fecha_vencimiento?: string; // Fecha de vencimiento YYYY-MM-DD opcional
   lote?: string; // Número de lote opcional
@@ -143,6 +144,7 @@ export interface Venta {
     alicuota_iva: TipoAlicuotaIva;
     es_exento: boolean;
     iva_monto_ves?: number;
+    unidad_medida?: string;
   }[];
 }
 

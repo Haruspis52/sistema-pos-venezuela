@@ -61,7 +61,16 @@ import {
   EyeOff,
   PauseCircle,
   PlayCircle,
+  Scale,
 } from "lucide-react";
+import { WeightQuantityModal } from "./WeightQuantityModal";
+import {
+  formatQuantity,
+  isBulkUnit,
+  isProductSoldByWeight,
+  roundMoney,
+  roundQuantity,
+} from "../utils/weightUtils";
 import {
   playScanBeep,
   playErrorBeep,
@@ -415,6 +424,11 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
   const [voidReasonBodega, setVoidReasonBodega] = useState<string>("Devolución de mercancía en mostrador");
   const [voidAdminPinBodega, setVoidAdminPinBodega] = useState<string>("");
   const [voidErrorBodega, setVoidErrorBodega] = useState<string>("");
+  const [weightModalState, setWeightModalState] = useState<{
+    product: Producto;
+    isEditingExisting: boolean;
+    initialQuantity?: number;
+  } | null>(null);
 
   const handleSelectThermalWidth = (w: ThermalPaperWidth) => {
     setThermalPaperWidth(w);
@@ -590,6 +604,61 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
     setVueltoMixtoUsdDelivered(0);
   }, [cashGivenUsd, effectiveTotalUsd]);
 
+  // Commit exact quantity (supports up to 3 decimals for weight/bulk products)
+  const commitProductQuantityToCart = (
+    product: Producto,
+    qty: number,
+    replaceExisting = false
+  ): boolean => {
+    const cleanQty = roundQuantity(qty);
+    if (cleanQty <= 0) {
+      if (replaceExisting) {
+        handleRemoveFromCart(product.id);
+      }
+      return false;
+    }
+
+    const existing = cart.find((item) => item.producto.id === product.id);
+    const currentQty = existing ? existing.cantidad : 0;
+    const targetQty = replaceExisting ? cleanQty : roundQuantity(currentQty + cleanQty);
+
+    if (targetQty > product.stock_actual + 0.0001) {
+      playErrorBeep();
+      showToast(
+        `⚠️ No hay suficiente stock disponible (Máx: ${formatQuantity(product.stock_actual, product.unidad_medida, { includeUnit: true })})`
+      );
+      return false;
+    }
+
+    playScanBeep();
+    setCart((prev) => {
+      const itemInCart = prev.find((item) => item.producto.id === product.id);
+      if (itemInCart) {
+        return prev.map((item) =>
+          item.producto.id === product.id
+            ? {
+                ...item,
+                cantidad: targetQty,
+                subtotal: roundMoney(targetQty * item.precio_unitario),
+              }
+            : item
+        );
+      }
+      return [
+        ...prev,
+        {
+          producto: product,
+          cantidad: targetQty,
+          precio_unitario: product.precio_venta,
+          subtotal: roundMoney(targetQty * product.precio_venta),
+          alicuota_iva: product.alicuota_iva,
+          es_exento: product.alicuota_iva === 0,
+        },
+      ];
+    });
+    return true;
+  };
+
   // Add to cart
   const handleAddToCart = (product: Producto) => {
     if (product.stock_actual <= 0) {
@@ -598,44 +667,16 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
       return;
     }
 
-    const existing = cart.find((item) => item.producto.id === product.id);
-    if (existing && existing.cantidad + 1 > product.stock_actual) {
-      playErrorBeep();
-      showToast(`⚠️ No hay más stock disponible (Máx: ${product.stock_actual})`);
+    // Si el producto se vende por peso / granel, abrir calculadora rápida de peso y monto ($ / Bs)
+    if (isProductSoldByWeight(product)) {
+      setWeightModalState({
+        product,
+        isEditingExisting: false,
+      });
       return;
     }
 
-    playScanBeep();
-    setCart((prev) => {
-      const itemInCart = prev.find((item) => item.producto.id === product.id);
-      if (itemInCart) {
-        const nextQty = Number((itemInCart.cantidad + 1).toFixed(3));
-        if (nextQty > product.stock_actual) {
-          return prev;
-        }
-        return prev.map((item) =>
-          item.producto.id === product.id
-            ? {
-                ...item,
-                cantidad: nextQty,
-                subtotal: Number((nextQty * item.precio_unitario).toFixed(2)),
-              }
-            : item
-        );
-      } else {
-        return [
-          ...prev,
-          {
-            producto: product,
-            cantidad: 1,
-            precio_unitario: product.precio_venta,
-            subtotal: product.precio_venta,
-            alicuota_iva: product.alicuota_iva,
-            es_exento: product.alicuota_iva === 0,
-          },
-        ];
-      }
-    });
+    commitProductQuantityToCart(product, 1, false);
   };
 
   // Handle commands dispatched from Command Palette (Ctrl+K or F2)
@@ -817,15 +858,28 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
     isCierreAuthModalOpen ||
     isClearHistoryConfirmOpen ||
     showWizarPosModal ||
-    showWizarPosConfigModal;
+    showWizarPosConfigModal ||
+    Boolean(weightModalState);
 
-  // Hook unificado con indexación O(1) en Map para el lector de códigos de barras físico
+  // Hook unificado con indexación O(1) en Map + decodificador de etiquetas de balanza EAN-13
   const { lastScannedProduct } = useHardwareBarcodeScanner({
     products,
     enabled: !anyModalOpen,
     onScanMatch: (found) => {
       handleAddToCart(found);
-      showToast(`📦 Escaneado: ${found.nombre} ($${found.precio_venta.toFixed(2)})`);
+      if (!isProductSoldByWeight(found)) {
+        showToast(`📦 Escaneado: ${found.nombre} ($${found.precio_venta.toFixed(2)})`);
+      }
+    },
+    onScaleScanMatch: (scaleRes) => {
+      const ok = commitProductQuantityToCart(scaleRes.product, scaleRes.quantity, false);
+      if (ok) {
+        const formatted = formatQuantity(scaleRes.quantity, scaleRes.product.unidad_medida, {
+          includeUnit: true,
+          forceDecimalsForBulk: true,
+        });
+        showToast(`⚖️ Etiqueta balanza: ${scaleRes.product.nombre} (${formatted})`);
+      }
     },
     onScanNotFound: (scannedCode) => {
       playErrorBeep();
@@ -1150,11 +1204,12 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
           items: cart.map((c) => ({
             producto_id: c.producto.id,
             nombre: c.producto.nombre,
-            cantidad: c.cantidad,
+            cantidad: roundQuantity(c.cantidad),
             precio_unitario: roundCurrency(c.precio_unitario),
             subtotal: roundCurrency(c.subtotal),
             alicuota_iva: 0,
             es_exento: true,
+            unidad_medida: c.producto.unidad_medida,
           })),
         };
         onRecordSale(ventaRecord);
@@ -1383,11 +1438,12 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
           items: cart.map((c) => ({
             producto_id: c.producto.id,
             nombre: c.producto.nombre,
-            cantidad: c.cantidad,
+            cantidad: roundQuantity(c.cantidad),
             precio_unitario: roundCurrency(c.precio_unitario),
             subtotal: roundCurrency(c.subtotal),
             alicuota_iva: 0,
             es_exento: true,
+            unidad_medida: c.producto.unidad_medida,
           })),
         };
         onRecordSale(ventaRecord);
@@ -2007,12 +2063,24 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
                             {p.codigo_barras}
                           </div>
                           {inCart ? (
-                            <span className="px-2 py-0.5 rounded-full bg-[#7B61C9] text-white faraday-keep-white text-[10px] font-mono font-bold shadow-sm shrink-0">
-                              x{inCart.cantidad}
+                            <span className="px-2 py-0.5 rounded-full bg-[#7B61C9] text-white faraday-keep-white text-[10px] font-mono tabular-nums font-bold shadow-sm shrink-0">
+                              {isProductSoldByWeight(p)
+                                ? formatQuantity(inCart.cantidad, p.unidad_medida, {
+                                    includeUnit: true,
+                                    forceDecimalsForBulk: true,
+                                  })
+                                : `x${formatQuantity(inCart.cantidad, p.unidad_medida)}`}
                             </span>
                           ) : isOutOfStock ? (
                             <span className="px-1.5 py-0.5 rounded-md bg-[#B42E46]/15 border border-[#B42E46]/35 text-[#B42E46] text-[9px] font-mono font-extrabold shrink-0">
                               Sin Stock
+                            </span>
+                          ) : isProductSoldByWeight(p) ? (
+                            <span
+                              className="w-5 h-5 rounded-full bg-[#E09F3E]/20 border border-[#E09F3E]/45 text-[#9A6310] flex items-center justify-center shrink-0 group-hover:bg-[#E09F3E] group-hover:text-white transition-colors"
+                              title="Producto por peso / granel"
+                            >
+                              <Scale className="w-3 h-3" />
                             </span>
                           ) : (
                             <span className="w-5 h-5 rounded-full bg-[#7B61C9]/15 border border-[#7B61C9]/30 text-[#7B61C9] flex items-center justify-center shrink-0 group-hover:bg-[#7B61C9] group-hover:text-white transition-colors">
@@ -2026,17 +2094,22 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
 
                         <div className="mt-2.5 pt-1.5 border-t border-white/60 flex items-end justify-between gap-1">
                           <div>
-                            <div className="text-sm font-extrabold text-[#9A6310] font-mono">
+                            <div className="text-sm font-extrabold text-[#9A6310] font-mono tabular-nums">
                               ${p.precio_venta.toFixed(2)}
+                              {isProductSoldByWeight(p) && (
+                                <span className="text-[10px] font-semibold text-[#5C646D]">
+                                  /{p.unidad_medida || "Kg"}
+                                </span>
+                              )}
                             </div>
-                            <div className="text-[10px] text-[#5C646D] font-mono font-medium">
+                            <div className="text-[10px] text-[#5C646D] font-mono tabular-nums font-medium">
                               Bs. {priceVes.toFixed(2)}
                             </div>
                           </div>
 
                           {/* Indicador Visual de Stock (Semáforo: Verde #248F78 / Ámbar #E09F3E / Rojo #B42E46) */}
                           <span
-                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9.5px] font-mono font-bold border shrink-0 ${
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[9.5px] font-mono tabular-nums font-bold border shrink-0 ${
                               isOutOfStock
                                 ? "bg-[#B42E46]/15 text-[#B42E46] border-[#B42E46]/35"
                                 : isLowStock
@@ -2047,7 +2120,7 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
                               isOutOfStock
                                 ? "Producto agotado (0 unidades)"
                                 : isLowStock
-                                ? `Quedan pocas unidades (Stock mínimo: ${minStock})`
+                                ? `Quedan pocas existencias (Stock mínimo: ${minStock})`
                                 : "Stock saludable"
                             }
                           >
@@ -2064,8 +2137,8 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
                               {isOutOfStock
                                 ? "Agotado"
                                 : isLowStock
-                                ? `Bajo: ${p.stock_actual}`
-                                : `Stock: ${p.stock_actual}`}
+                                ? `Bajo: ${formatQuantity(p.stock_actual, p.unidad_medida)}`
+                                : `Stock: ${formatQuantity(p.stock_actual, p.unidad_medida)}`}
                             </span>
                           </span>
                         </div>
@@ -2321,6 +2394,7 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
                 ) : (
                   cart.map((item) => {
                     const isEditingThisQty = editingCartProductId === item.producto.id;
+                    const isBulkItem = isProductSoldByWeight(item.producto);
                     return (
                       <div
                         key={item.producto.id}
@@ -2330,77 +2404,111 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
                           <div className="text-xs font-extrabold text-[#222629] truncate">
                             {item.producto.nombre}
                           </div>
-                          <div className="text-[10px] text-[#5C646D] font-mono">
-                            ${item.precio_unitario.toFixed(2)} c/u • Bs.{" "}
+                          <div className="text-[10px] text-[#5C646D] font-mono tabular-nums">
+                            ${item.precio_unitario.toFixed(2)}
+                            {isBulkItem ? `/${item.producto.unidad_medida || "Kg"}` : " c/u"} • Bs.{" "}
                             {(item.precio_unitario * bcvRate).toFixed(2)}
                           </div>
                         </div>
 
-                        {/* Quantity Controls + Direct Click-to-Edit for Pesables (Kg / Gramos) & Multi-units */}
-                        <div className="flex items-center gap-1 bg-white/60 p-1 rounded-lg border border-white/75">
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleUpdateCartQuantity(item.producto.id, -1)
-                            }
-                            className="w-5 h-5 rounded flex items-center justify-center bg-[#EEE8DB] hover:bg-[#E09F3E] text-[#222629] font-bold text-xs transition-colors cursor-pointer"
-                            title="Restar 1"
-                          >
-                            -
-                          </button>
-
-                          {isEditingThisQty ? (
-                            <input
-                              type="number"
-                              step="any"
-                              min="0.001"
-                              value={editingCartQtyValue}
-                              onChange={(e) => setEditingCartQtyValue(e.target.value)}
-                              onBlur={() =>
-                                handleCommitDirectCartQuantity(
-                                  item.producto.id,
-                                  editingCartQtyValue
-                                )
+                        {/* Quantity Controls + Weight/Amount Calculator for Pesables */}
+                        {isBulkItem ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setWeightModalState({
+                                  product: item.producto,
+                                  isEditingExisting: true,
+                                  initialQuantity: item.cantidad,
+                                })
                               }
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#E09F3E]/20 hover:bg-[#E09F3E]/35 border border-[#E09F3E]/50 text-[#222629] font-mono tabular-nums font-extrabold text-xs transition-colors cursor-pointer whitespace-nowrap"
+                              title="Clic para ajustar peso o calcular por monto ($ / Bs)"
+                            >
+                              <Scale className="w-3 h-3 text-[#9A6310] shrink-0" />
+                              <span>
+                                {formatQuantity(item.cantidad, item.producto.unidad_medida, {
+                                  includeUnit: true,
+                                  forceDecimalsForBulk: true,
+                                })}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveFromCart(item.producto.id)}
+                              className="w-5 h-5 rounded flex items-center justify-center text-[#5C646D] hover:bg-rose-500/15 hover:text-rose-600 transition-colors cursor-pointer"
+                              title="Quitar de la canasta"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1 bg-white/60 p-1 rounded-lg border border-white/75">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                handleUpdateCartQuantity(item.producto.id, -1)
+                              }
+                              className="w-5 h-5 rounded flex items-center justify-center bg-[#EEE8DB] hover:bg-[#E09F3E] text-[#222629] font-bold text-xs transition-colors cursor-pointer"
+                              title="Restar 1"
+                            >
+                              -
+                            </button>
+
+                            {isEditingThisQty ? (
+                              <input
+                                type="number"
+                                step="any"
+                                min="0.001"
+                                value={editingCartQtyValue}
+                                onChange={(e) => setEditingCartQtyValue(e.target.value)}
+                                onBlur={() =>
                                   handleCommitDirectCartQuantity(
                                     item.producto.id,
                                     editingCartQtyValue
-                                  );
-                                } else if (e.key === "Escape") {
-                                  setEditingCartProductId(null);
+                                  )
                                 }
-                              }}
-                              autoFocus
-                              className="w-14 text-center text-xs font-mono font-extrabold text-[#222629] bg-white border border-[#E09F3E] rounded px-1 py-0.5 focus:outline-none"
-                            />
-                          ) : (
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    handleCommitDirectCartQuantity(
+                                      item.producto.id,
+                                      editingCartQtyValue
+                                    );
+                                  } else if (e.key === "Escape") {
+                                    setEditingCartProductId(null);
+                                  }
+                                }}
+                                autoFocus
+                                className="w-14 text-center text-xs font-mono tabular-nums font-extrabold text-[#222629] bg-white border border-[#E09F3E] rounded px-1 py-0.5 focus:outline-none"
+                              />
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingCartProductId(item.producto.id);
+                                  setEditingCartQtyValue(String(item.cantidad));
+                                }}
+                                className="min-w-[32px] px-1 py-0.5 rounded hover:bg-[#E09F3E]/25 text-center text-xs font-mono tabular-nums font-extrabold text-[#222629] border border-transparent hover:border-[#E09F3E]/50 transition-all cursor-text"
+                                title="Clic para escribir cantidad exacta (ej: 2.5 o 12)"
+                              >
+                                {formatQuantity(item.cantidad, item.producto.unidad_medida)}
+                              </button>
+                            )}
+
                             <button
                               type="button"
-                              onClick={() => {
-                                setEditingCartProductId(item.producto.id);
-                                setEditingCartQtyValue(String(item.cantidad));
-                              }}
-                              className="min-w-[32px] px-1 py-0.5 rounded hover:bg-[#E09F3E]/25 text-center text-xs font-mono font-extrabold text-[#222629] border border-transparent hover:border-[#E09F3E]/50 transition-all cursor-text"
-                              title="Clic para escribir cantidad exacta o peso en Kg (ej: 2.5 o 12)"
+                              onClick={() =>
+                                handleUpdateCartQuantity(item.producto.id, 1)
+                              }
+                              className="w-5 h-5 rounded flex items-center justify-center bg-[#EEE8DB] hover:bg-[#E09F3E] text-[#222629] font-bold text-xs transition-colors cursor-pointer"
+                              title="Sumar 1"
                             >
-                              {item.cantidad}
+                              +
                             </button>
-                          )}
-
-                          <button
-                            type="button"
-                            onClick={() =>
-                              handleUpdateCartQuantity(item.producto.id, 1)
-                            }
-                            className="w-5 h-5 rounded flex items-center justify-center bg-[#EEE8DB] hover:bg-[#E09F3E] text-[#222629] font-bold text-xs transition-colors cursor-pointer"
-                            title="Sumar 1"
-                          >
-                            +
-                          </button>
-                        </div>
+                          </div>
+                        )}
 
                         <div className="text-right font-mono min-w-[70px]">
                           <div className="text-xs font-extrabold text-[#9A6310]">
@@ -4498,14 +4606,23 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
                     <span>CANT / ART</span>
                     <span>TOTAL ($)</span>
                   </div>
-                  {completedSaleTicket.items.map((it, idx) => (
-                    <div key={idx} className="flex justify-between">
-                      <span className="truncate pr-1">
-                        {it.cantidad}x {it.producto.nombre}
-                      </span>
-                      <span>${it.subtotal.toFixed(2)}</span>
-                    </div>
-                  ))}
+                  {completedSaleTicket.items.map((it, idx) => {
+                    const isBulk = isBulkUnit(it.producto.unidad_medida) || isProductSoldByWeight(it.producto);
+                    const qtyLabel = isBulk
+                      ? formatQuantity(it.cantidad, it.producto.unidad_medida, {
+                          includeUnit: true,
+                          forceDecimalsForBulk: true,
+                        })
+                      : `${formatQuantity(it.cantidad, it.producto.unidad_medida)}x`;
+                    return (
+                      <div key={idx} className="flex justify-between gap-1">
+                        <span className="truncate pr-1 tabular-nums">
+                          {qtyLabel} {it.producto.nombre}
+                        </span>
+                        <span className="shrink-0 tabular-nums">${it.subtotal.toFixed(2)}</span>
+                      </div>
+                    );
+                  })}
                 </div>
 
                 <div className="space-y-0.5 pt-1 text-right font-bold text-xs">
@@ -4600,10 +4717,11 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
                       tasaBcv: bcvRate,
                       items: completedSaleTicket.items.map((it) => ({
                         nombre: it.producto.nombre,
-                        cantidad: it.cantidad,
+                        cantidad: roundQuantity(it.cantidad),
                         precioUnitarioUsd: it.precio_unitario,
                         subtotalUsd: it.subtotal,
                         alicuotaIva: it.alicuota_iva,
+                        unidadMedida: it.producto.unidad_medida,
                       })),
                       subtotalProductosUsd: completedSaleTicket.subtotalProductosUsd,
                       totalUsd: completedSaleTicket.totalUsd,
@@ -5952,6 +6070,33 @@ export const BodegaEditionView: React.FC<BodegaEditionViewProps> = React.memo(({
           </div>
         </div>
       )}
+
+      {/* Calculadora Rápida de Peso / Granel y Monto ($ / Bs) para Edición Bodega */}
+      <WeightQuantityModal
+        isOpen={Boolean(weightModalState)}
+        product={weightModalState?.product || null}
+        bcvRate={bcvRate}
+        initialQuantity={weightModalState?.initialQuantity}
+        existingCartQuantity={
+          weightModalState && !weightModalState.isEditingExisting
+            ? cart.find((c) => c.producto.id === weightModalState.product.id)?.cantidad || 0
+            : 0
+        }
+        isEditingExisting={Boolean(weightModalState?.isEditingExisting)}
+        theme="bodega"
+        onConfirm={(qty) => {
+          if (!weightModalState) return;
+          const ok = commitProductQuantityToCart(
+            weightModalState.product,
+            qty,
+            weightModalState.isEditingExisting
+          );
+          if (ok) {
+            setWeightModalState(null);
+          }
+        }}
+        onCancel={() => setWeightModalState(null)}
+      />
     </div>
   );
 });

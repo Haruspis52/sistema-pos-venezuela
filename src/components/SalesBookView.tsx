@@ -27,6 +27,7 @@ import {
   KeyRound,
 } from "lucide-react";
 import { getStoredEmisorFiscal, verifyAdminPin } from "../mockDb";
+import { formatQuantity, isBulkUnit } from "../utils/weightUtils";
 import { openInvoicesFolder, downloadTodayInvoicesZip, downloadInvoiceTicketTxt } from "../services/invoiceStorageService";
 import {
   printThermalTicket,
@@ -816,12 +817,19 @@ export const SalesBookView: React.FC<SalesBookViewProps> = React.memo(({
                   {selectedSale.items?.map((it, idx) => {
                     const rateToUse = selectedSale.tasa_bcv_aplicada ?? bcvRate ?? 36.5;
                     const subtotalItem = it.subtotal ?? 0;
+                    const isBulk = isBulkUnit(it.unidad_medida);
+                    const qtyText = isBulk
+                      ? formatQuantity(it.cantidad ?? 1, it.unidad_medida, {
+                          includeUnit: true,
+                          forceDecimalsForBulk: true,
+                        })
+                      : `${formatQuantity(it.cantidad ?? 1, it.unidad_medida)}x`;
                     return (
-                      <div key={idx} className="flex justify-between text-[10px]">
-                        <span>
-                          {it.cantidad ?? 1}x {it.nombre} {(it.alicuota_iva ?? 16) > 0 ? "(G)" : "(E)"}
+                      <div key={idx} className="flex justify-between gap-2 text-[10px]">
+                        <span className="tabular-nums">
+                          {qtyText} {it.nombre} {(it.alicuota_iva ?? 16) > 0 ? "(G)" : "(E)"}
                         </span>
-                        <span>
+                        <span className="tabular-nums shrink-0">
                           Bs. {(subtotalItem * rateToUse).toFixed(2)}
                         </span>
                       </div>

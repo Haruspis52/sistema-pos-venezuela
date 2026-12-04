@@ -27,7 +27,14 @@ import {
   Check,
   KeyRound,
   FileDown,
+  Scale,
 } from "lucide-react";
+import {
+  formatQuantity,
+  isBulkUnit,
+  isProductSoldByWeight,
+  roundQuantity,
+} from "../utils/weightUtils";
 import {
   useResizableColumns,
   ColumnResizeHandle,
@@ -202,6 +209,7 @@ export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
   const [formStock, setFormStock] = useState<string>("");
   const [formMinStock, setFormMinStock] = useState<string>("5");
   const [formUnit, setFormUnit] = useState<string>("Pza");
+  const [formSoldByWeight, setFormSoldByWeight] = useState<boolean>(false);
   const [formAlicuotaIva, setFormAlicuotaIva] = useState<TipoAlicuotaIva>(16);
   const [formExpirationDate, setFormExpirationDate] = useState<string>("");
   const [formBatch, setFormBatch] = useState<string>("");
@@ -417,6 +425,7 @@ export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
     setFormStock("10");
     setFormMinStock("5");
     setFormUnit("Pza");
+    setFormSoldByWeight(false);
     setFormAlicuotaIva(16);
     setFormExpirationDate("");
     setFormBatch("");
@@ -433,6 +442,7 @@ export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
     setFormStock((p.stock_actual ?? 0).toString());
     setFormMinStock((p.stock_minimo ?? 5).toString());
     setFormUnit(p.unidad_medida || "Pza");
+    setFormSoldByWeight(isProductSoldByWeight(p));
     setFormAlicuotaIva((p.alicuota_iva === 0 ? 0 : 16) as TipoAlicuotaIva);
     setFormExpirationDate(p.fecha_vencimiento || "");
     setFormBatch(p.lote || "");
@@ -445,8 +455,8 @@ export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
 
     const costNum = parseFloat(formCost) || 0;
     const priceNum = parseFloat(formPrice) || 0;
-    const stockNum = parseFloat(formStock) || 0;
-    const minNum = parseFloat(formMinStock) || 5;
+    const stockNum = roundQuantity(Math.max(0, parseFloat(formStock) || 0));
+    const minNum = roundQuantity(Math.max(0, parseFloat(formMinStock) || 5));
 
     const catObj = categories.find((c) => c.id === formCatId);
 
@@ -464,7 +474,8 @@ export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
           precio_venta: priceNum,
           stock_actual: stockNum,
           stock_minimo: minNum,
-          unidad_medida: formUnit,
+          unidad_medida: formUnit.trim() || "Pza",
+          venta_por_peso: formSoldByWeight,
           alicuota_iva: formAlicuotaIva,
           fecha_vencimiento: formExpirationDate.trim() || undefined,
           lote: formBatch.trim() || undefined,
@@ -483,7 +494,8 @@ export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
         precio_venta: priceNum,
         stock_actual: stockNum,
         stock_minimo: minNum,
-        unidad_medida: formUnit,
+        unidad_medida: formUnit.trim() || "Pza",
+        venta_por_peso: formSoldByWeight,
         alicuota_iva: formAlicuotaIva,
         fecha_registro: new Date().toISOString().slice(0, 19).replace("T", " "),
         fecha_vencimiento: formExpirationDate.trim() || undefined,
@@ -1261,7 +1273,7 @@ export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
                           className="group inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-lg hover:bg-slate-800 transition-colors cursor-pointer"
                         >
                           <span
-                            className={`font-mono font-bold text-sm ${
+                            className={`font-mono tabular-nums font-bold text-sm ${
                               isOutOfStock
                                 ? "text-rose-400"
                                 : isLowStock
@@ -1269,9 +1281,12 @@ export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
                                 : "text-emerald-400"
                             }`}
                           >
-                            {p.stock_actual}
+                            {formatQuantity(p.stock_actual, p.unidad_medida)}
                           </span>
-                          <span className="text-[10px] text-slate-500">{p.unidad_medida}</span>
+                          <span className="text-[10px] text-slate-400">
+                            {p.unidad_medida}
+                            {isProductSoldByWeight(p) ? " · Granel" : ""}
+                          </span>
                           {permissions.puedeAjustarStockManual && (
                             <ArrowUpDown className="w-3 h-3 text-slate-600 group-hover:text-blue-400 transition-colors" />
                           )}
@@ -1461,11 +1476,66 @@ export const InventoryView: React.FC<InventoryViewProps> = React.memo(({
                   <input
                     type="text"
                     value={formUnit}
-                    onChange={(e) => setFormUnit(e.target.value)}
-                    placeholder="Pza, Kg, Lt, Bulto..."
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setFormUnit(next);
+                      if (isBulkUnit(next)) {
+                        setFormSoldByWeight(true);
+                      }
+                    }}
+                    placeholder="Pza, Kg, Lt, Metro..."
                     className="w-full bg-[#111317] border border-slate-700 rounded-lg px-3 py-2 text-white"
                   />
+                  <div className="flex flex-wrap gap-1 mt-1.5">
+                    {["Pza", "Kg", "Lt", "Metro", "Caja"].map((u) => (
+                      <button
+                        key={u}
+                        type="button"
+                        onClick={() => {
+                          setFormUnit(u);
+                          setFormSoldByWeight(isBulkUnit(u));
+                        }}
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border transition-colors cursor-pointer ${
+                          formUnit.toLowerCase() === u.toLowerCase()
+                            ? "bg-blue-600/25 border-blue-500 text-blue-300"
+                            : "bg-[#111317] border-slate-700 text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        {u}
+                      </button>
+                    ))}
+                  </div>
                 </div>
+              </div>
+
+              {/* Modo Venta por Peso / Granel */}
+              <div className="px-3 py-2 rounded-xl bg-[#12141a] border border-slate-800 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                    <Scale className="w-3.5 h-3.5 text-blue-400 shrink-0" />
+                    <span>Venta por peso / granel (fraccionado)</span>
+                  </div>
+                  <p className="text-[10.5px] text-slate-400 mt-0.5 leading-snug">
+                    En caja abre calculadora de peso ({formUnit || "Kg"} / subunidad) y venta por monto ($ o Bs).
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={formSoldByWeight}
+                  onClick={() => setFormSoldByWeight((prev) => !prev)}
+                  className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+                    formSoldByWeight
+                      ? "bg-blue-600"
+                      : "bg-slate-500/60"
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow-sm transition-transform duration-150 ${
+                      formSoldByWeight ? "translate-x-4" : "translate-x-0"
+                    }`}
+                  />
+                </button>
               </div>
 
               {/* Tratamiento Tributario IVA SENIAT */}

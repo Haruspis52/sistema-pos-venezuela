@@ -601,13 +601,17 @@ export function roundCurrency(value: number): number {
 }
 
 // ============================================================================
-// CACHÉ EN MEMORIA, MULTI-VENTANA Y RESPALDO ESPEJO AUTOMÁTICO EN DISCO DURO
+// CACHÉ EN MEMORIA, MOTOR SQLITE LOCAL (datos_locales/pos.db) Y SYNC EN RED LAN
 // ============================================================================
 const memoryStorageCache = new Map<string, any>();
 const pendingStorageWrites = new Map<string, string>();
+const dirtySqliteKeys = new Map<string, string>();
 let storageFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let diskMirrorSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lastMirroredPayloadStr: string = "";
+let lastKnownSqliteRevision: number = 0;
+let isSqliteWriteInFlight: boolean = false;
+let sqliteLivePollTimer: ReturnType<typeof setInterval> | null = null;
 
 const MIRRORED_STORAGE_KEYS = [
   STORAGE_KEY_PRODUCTS,
@@ -624,25 +628,47 @@ const MIRRORED_STORAGE_KEYS = [
   "sqlite_negocio_cliente_config_v1",
   "sqlite_initial_setup_completed_v1",
   "sistema_edicion_activa",
+  "sqlite_clientes_directorio_v1",
+  "sqlite_emisor_fiscal_v1",
+  STORAGE_KEY_GLOBAL_BILLING_CONFIG,
 ];
 
-function buildDiskMirrorPayload(): string | null {
+const MIRRORED_KEYS_SET = new Set<string>(MIRRORED_STORAGE_KEYS);
+
+function collectKeysForSqliteSync(onlyDirty = false): Record<string, string> | null {
   try {
     const keysPayload: Record<string, string> = {};
     let count = 0;
+
+    if (onlyDirty && dirtySqliteKeys.size > 0) {
+      dirtySqliteKeys.forEach((serialized, k) => {
+        if (MIRRORED_KEYS_SET.has(k)) {
+          keysPayload[k] = serialized;
+          count++;
+        }
+      });
+      return count > 0 ? keysPayload : null;
+    }
+
     for (const k of MIRRORED_STORAGE_KEYS) {
+      if (dirtySqliteKeys.has(k)) {
+        keysPayload[k] = dirtySqliteKeys.get(k)!;
+        count++;
+        continue;
+      }
+      if (memoryStorageCache.has(k)) {
+        const cached = memoryStorageCache.get(k);
+        keysPayload[k] = typeof cached === "string" ? cached : JSON.stringify(cached);
+        count++;
+        continue;
+      }
       const raw = localStorage.getItem(k);
       if (raw !== null) {
         keysPayload[k] = raw;
         count++;
       }
     }
-    if (count === 0) return null;
-    const body = JSON.stringify({ keys: keysPayload });
-    if (body === lastMirroredPayloadStr) {
-      return null;
-    }
-    return body;
+    return count > 0 ? keysPayload : null;
   } catch {
     return null;
   }
@@ -653,9 +679,19 @@ function flushDiskMirrorNow(useBeacon = false): void {
     clearTimeout(diskMirrorSyncTimer);
     diskMirrorSyncTimer = null;
   }
-  const body = buildDiskMirrorPayload();
-  if (!body) return;
-  lastMirroredPayloadStr = body;
+  const hasDirty = dirtySqliteKeys.size > 0;
+  const keysToFlush = collectKeysForSqliteSync(hasDirty);
+  if (!keysToFlush) return;
+
+  const body = JSON.stringify({ keys: keysToFlush });
+  if (!hasDirty && body === lastMirroredPayloadStr) return;
+  if (!hasDirty) {
+    lastMirroredPayloadStr = body;
+  }
+
+  // Tomar snapshot de claves enviadas y limpiar la cola sucia (se restauran si falla el fetch)
+  const sentDirtyEntries = Array.from(dirtySqliteKeys.entries());
+  dirtySqliteKeys.clear();
 
   if (useBeacon && typeof navigator !== "undefined" && typeof navigator.sendBeacon === "function") {
     try {
@@ -665,18 +701,35 @@ function flushDiskMirrorNow(useBeacon = false): void {
     } catch {}
   }
 
+  isSqliteWriteInFlight = true;
   fetch("/api/storage/snapshot", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body,
     keepalive: useBeacon,
-  }).catch(() => {
-    // Permitir reintento en el siguiente ciclo si falló la red local
-    lastMirroredPayloadStr = "";
-  });
+  })
+    .then(async (res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json().catch(() => null);
+      if (data && typeof data.revision === "number" && data.revision > lastKnownSqliteRevision) {
+        lastKnownSqliteRevision = data.revision;
+      }
+    })
+    .catch(() => {
+      // Re-encolar claves si falló la comunicación temporal con el servidor local
+      for (const [k, v] of sentDirtyEntries) {
+        if (!dirtySqliteKeys.has(k)) {
+          dirtySqliteKeys.set(k, v);
+        }
+      }
+      lastMirroredPayloadStr = "";
+    })
+    .finally(() => {
+      isSqliteWriteInFlight = false;
+    });
 }
 
-function scheduleDiskMirrorSync(): void {
+function scheduleDiskMirrorSync(delayMs = 450): void {
   if (typeof window === "undefined") return;
   if (diskMirrorSyncTimer) {
     clearTimeout(diskMirrorSyncTimer);
@@ -684,12 +737,36 @@ function scheduleDiskMirrorSync(): void {
   diskMirrorSyncTimer = setTimeout(() => {
     diskMirrorSyncTimer = null;
     flushDiskMirrorNow(false);
-  }, 4000);
+  }, delayMs);
+}
+
+function applySqliteKeysToBrowserCache(keysMap: Record<string, string>): void {
+  Object.entries(keysMap).forEach(([k, v]) => {
+    if (typeof v !== "string") return;
+    // Cargar primero en caché RAM (sin límite de 5MB) y luego intentar reflejar en localStorage
+    try {
+      const firstChar = v.trim()[0];
+      if (firstChar === "[" || firstChar === "{") {
+        memoryStorageCache.set(k, JSON.parse(v));
+      } else {
+        memoryStorageCache.set(k, v);
+      }
+    } catch {
+      memoryStorageCache.set(k, v);
+    }
+
+    try {
+      localStorage.setItem(k, v);
+    } catch {
+      // Si el navegador excedió su cuota de 5MB, los datos completos siguen intactos en RAM + SQLite
+    }
+  });
 }
 
 /**
- * Si el navegador perdió su localStorage (por limpieza de historial/caché),
- * restaura automáticamente el respaldo espejo guardado en el disco duro del servidor.
+ * Sincroniza al inicio contra la base de datos local SQLite (`datos_locales/pos.db`):
+ * - Si SQLite tiene datos guardados (de esta PC o de otra caja en red LAN), hidrata el cliente.
+ * - Si SQLite aún está vacío pero el navegador tiene datos locales previos, los migra automáticamente a SQLite.
  */
 export async function restoreFromDiskSnapshotIfNeeded(): Promise<boolean> {
   if (typeof window === "undefined") return false;
@@ -709,20 +786,26 @@ export async function restoreFromDiskSnapshotIfNeeded(): Promise<boolean> {
       } catch {}
     }
 
-    if (hasLocalData) {
-      // Ya tiene datos locales activos; respaldar una copia fresca en disco en segundo plano
-      scheduleDiskMirrorSync();
-      return false;
-    }
-
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3500);
     const res = await fetch("/api/storage/snapshot", { signal: controller.signal });
     clearTimeout(timer);
 
-    if (!res.ok) return false;
+    if (!res.ok) {
+      if (hasLocalData) scheduleDiskMirrorSync(600);
+      return false;
+    }
+
     const data = await res.json();
+    if (typeof data?.revision === "number") {
+      lastKnownSqliteRevision = data.revision;
+    }
+
     if (!data?.found || !data?.keys || typeof data.keys !== "object") {
+      // SQLite recién creado: migrar los datos que ya existían en localStorage hacia pos.db
+      if (hasLocalData || hasSetupDone) {
+        flushDiskMirrorNow(false);
+      }
       return false;
     }
 
@@ -731,44 +814,101 @@ export async function restoreFromDiskSnapshotIfNeeded(): Promise<boolean> {
     const snapSales = keysMap[STORAGE_KEY_SALES] ? JSON.parse(keysMap[STORAGE_KEY_SALES]) : [];
     const snapSetup = keysMap["sqlite_initial_setup_completed_v1"] === "true";
 
-    if (
-      !snapSetup &&
-      (!Array.isArray(snapProducts) || snapProducts.length === 0) &&
-      (!Array.isArray(snapSales) || snapSales.length === 0)
-    ) {
+    const sqliteHasMeaningfulData =
+      snapSetup ||
+      (Array.isArray(snapProducts) && snapProducts.length > 0) ||
+      (Array.isArray(snapSales) && snapSales.length > 0);
+
+    if (!sqliteHasMeaningfulData) {
+      if (hasLocalData || hasSetupDone) {
+        flushDiskMirrorNow(false);
+      }
       return false;
     }
 
-    Object.entries(keysMap).forEach(([k, v]) => {
-      if (typeof v === "string") {
-        try {
-          localStorage.setItem(k, v);
-        } catch {}
-      }
-    });
+    // Verificar si el servidor SQLite tiene datos más completos o si es otra caja / navegador limpio
+    const shouldHydrateFromSqlite =
+      !hasLocalData ||
+      (Array.isArray(snapSales) &&
+        (!existingSalesRaw || snapSales.length !== (JSON.parse(existingSalesRaw || "[]").length || 0))) ||
+      (Array.isArray(snapProducts) &&
+        (!existingProductsRaw || snapProducts.length !== (JSON.parse(existingProductsRaw || "[]").length || 0)));
 
-    memoryStorageCache.clear();
+    if (!shouldHydrateFromSqlite) {
+      return false;
+    }
+
+    applySqliteKeysToBrowserCache(keysMap);
     return true;
   } catch {
     return false;
   }
 }
 
+/**
+ * Sincronización periódica ultraligera contra SQLite para mantener varias cajas
+ * (PC principal + otra PC o tablet en la misma red Wi-Fi/LAN) sincronizadas en vivo.
+ */
+export function startSqliteLiveSync(intervalMs = 8000): () => void {
+  if (typeof window === "undefined") return () => {};
+  if (sqliteLivePollTimer) {
+    clearInterval(sqliteLivePollTimer);
+    sqliteLivePollTimer = null;
+  }
+
+  sqliteLivePollTimer = setInterval(async () => {
+    if (document.visibilityState === "hidden") return;
+    if (isSqliteWriteInFlight || dirtySqliteKeys.size > 0 || pendingStorageWrites.size > 0) {
+      return;
+    }
+
+    try {
+      const revRes = await fetch("/api/sqlite/revision", { cache: "no-store" });
+      if (!revRes.ok) return;
+      const revData = await revRes.json();
+      const serverRev = typeof revData?.revision === "number" ? revData.revision : 0;
+
+      if (serverRev > 0 && serverRev > lastKnownSqliteRevision) {
+        const snapRes = await fetch("/api/storage/snapshot", { cache: "no-store" });
+        if (!snapRes.ok) return;
+        const snapData = await snapRes.json();
+        if (snapData?.found && snapData?.keys && typeof snapData.keys === "object") {
+          lastKnownSqliteRevision =
+            typeof snapData.revision === "number" ? snapData.revision : serverRev;
+          applySqliteKeysToBrowserCache(snapData.keys as Record<string, string>);
+          window.dispatchEvent(
+            new CustomEvent("faraday:storage-external-sync", {
+              detail: { source: "sqlite-lan", revision: lastKnownSqliteRevision },
+            })
+          );
+        }
+      }
+    } catch {
+      // Silencioso si el servidor se está reiniciando o no hay red temporal
+    }
+  }, intervalMs);
+
+  return () => {
+    if (sqliteLivePollTimer) {
+      clearInterval(sqliteLivePollTimer);
+      sqliteLivePollTimer = null;
+    }
+  };
+}
+
 function tryRecoverFromQuotaExceeded(failedKey: string, serializedValue: string): void {
   try {
-    // Recortar movimientos antiguos del Kardex en localStorage conservando los 1,200 más recientes
+    // En SQLite el historial completo se conserva sin límites; en localStorage solo se aligera el caché del navegador
     const rawMovs = localStorage.getItem(STORAGE_KEY_MOVEMENTS);
     if (rawMovs) {
       const parsedMovs = JSON.parse(rawMovs);
-      if (Array.isArray(parsedMovs) && parsedMovs.length > 1200) {
-        const trimmedMovs = parsedMovs.slice(-1200);
-        localStorage.setItem(STORAGE_KEY_MOVEMENTS, JSON.stringify(trimmedMovs));
-        memoryStorageCache.set(STORAGE_KEY_MOVEMENTS, trimmedMovs);
+      if (Array.isArray(parsedMovs) && parsedMovs.length > 600) {
+        localStorage.setItem(STORAGE_KEY_MOVEMENTS, JSON.stringify(parsedMovs.slice(-600)));
       }
     }
     localStorage.setItem(failedKey, serializedValue);
   } catch (retryErr) {
-    console.error(`[Estabilidad] No se pudo liberar cuota en localStorage para ${failedKey}:`, retryErr);
+    console.warn(`[SQLite] Caché localStorage lleno para ${failedKey}; persistencia completa asegurada en SQLite (pos.db).`, retryErr);
   }
 }
 
@@ -779,21 +919,24 @@ function flushPendingStorageWrites(): void {
   }
   if (pendingStorageWrites.size === 0) return;
   pendingStorageWrites.forEach((serialized, key) => {
+    if (MIRRORED_KEYS_SET.has(key)) {
+      dirtySqliteKeys.set(key, serialized);
+    }
     try {
       localStorage.setItem(key, serialized);
     } catch (e) {
-      console.warn(`[Estabilidad] Cuota de localStorage alcanzada en ${key}, optimizando espacio...`, e);
+      console.warn(`[SQLite] Cuota de localStorage alcanzada en ${key}, respaldando directamente en pos.db...`, e);
       tryRecoverFromQuotaExceeded(key, serialized);
     }
   });
   pendingStorageWrites.clear();
-  scheduleDiskMirrorSync();
+  scheduleDiskMirrorSync(350);
 }
 
 if (typeof window !== "undefined") {
   window.addEventListener("beforeunload", () => {
     flushPendingStorageWrites();
-    if (diskMirrorSyncTimer) {
+    if (diskMirrorSyncTimer || dirtySqliteKeys.size > 0) {
       flushDiskMirrorNow(true);
     }
   });
@@ -817,6 +960,9 @@ function scheduleCachedWrite<T>(key: string, value: T, immediate = false): void 
   memoryStorageCache.set(key, value);
   try {
     const serialized = typeof value === "string" ? value : JSON.stringify(value);
+    if (MIRRORED_KEYS_SET.has(key)) {
+      dirtySqliteKeys.set(key, serialized);
+    }
     if (immediate) {
       pendingStorageWrites.delete(key);
       try {
@@ -824,7 +970,7 @@ function scheduleCachedWrite<T>(key: string, value: T, immediate = false): void 
       } catch {
         tryRecoverFromQuotaExceeded(key, serialized);
       }
-      scheduleDiskMirrorSync();
+      scheduleDiskMirrorSync(250);
       return;
     }
     pendingStorageWrites.set(key, serialized);
@@ -2025,6 +2171,9 @@ export function resetEntireApplication(): void {
       clearTimeout(storageFlushTimer);
       storageFlushTimer = null;
     }
+    dirtySqliteKeys.clear();
+    pendingStorageWrites.clear();
+    lastKnownSqliteRevision = 0;
     lastMirroredPayloadStr = "";
     clearMemoryStorageCache();
     localStorage.clear();

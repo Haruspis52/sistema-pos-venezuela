@@ -76,7 +76,8 @@ export function calculateFiscalTotals(params: {
   const igtfVes = round2(igtfUsd * bcvRate);
   const totalVes = round2(totalUsd * bcvRate);
 
-  const totalItems = cart.reduce((sum, item) => sum + item.cantidad, 0);
+  const totalItems =
+    Math.round((cart.reduce((sum, item) => sum + item.cantidad, 0) + Number.EPSILON) * 1000) / 1000;
 
   return {
     baseExentaUsd,

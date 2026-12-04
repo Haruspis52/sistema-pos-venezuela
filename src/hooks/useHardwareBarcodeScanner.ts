@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Producto } from "../types";
+import { parseScaleBarcode, ScaleBarcodeParseResult } from "../utils/weightUtils";
 
 export interface UseHardwareBarcodeScannerOptions {
   products: Producto[];
   enabled?: boolean;
   onScanMatch: (product: Producto, scannedCode: string) => void;
+  onScaleScanMatch?: (result: ScaleBarcodeParseResult, scannedCode: string) => void;
   onScanNotFound?: (scannedCode: string) => void;
 }
 
@@ -12,17 +14,20 @@ export interface UseHardwareBarcodeScannerReturn {
   lastScannedProduct: string | null;
   setLastScannedProduct: (name: string | null) => void;
   findProductByCode: (code: string) => Producto | undefined;
+  findScaleBarcodeMatch: (code: string) => ScaleBarcodeParseResult | null;
   barcodeIndexSize: number;
 }
 
 /**
  * Hook unificado para lectores físicos de código de barras (USB / Bluetooth HID)
- * Incluye indexación O(1) en memoria (Map) por código de barras, ID y código interno.
+ * Incluye indexación O(1) en memoria (Map) por código de barras, ID y código interno,
+ * y decodificación automática de etiquetas de balanza comercial EAN-13 (prefijos 20–29).
  */
 export function useHardwareBarcodeScanner({
   products,
   enabled = true,
   onScanMatch,
+  onScaleScanMatch,
   onScanNotFound,
 }: UseHardwareBarcodeScannerOptions): UseHardwareBarcodeScannerReturn {
   const barcodeBufferRef = useRef<string>("");
@@ -31,11 +36,13 @@ export function useHardwareBarcodeScanner({
 
   // Mantener callbacks actualizados en refs para no re-registrar el listener en cada render
   const onScanMatchRef = useRef(onScanMatch);
+  const onScaleScanMatchRef = useRef(onScaleScanMatch);
   const onScanNotFoundRef = useRef(onScanNotFound);
   useEffect(() => {
     onScanMatchRef.current = onScanMatch;
+    onScaleScanMatchRef.current = onScaleScanMatch;
     onScanNotFoundRef.current = onScanNotFound;
-  }, [onScanMatch, onScanNotFound]);
+  }, [onScanMatch, onScaleScanMatch, onScanNotFound]);
 
   // Indexación O(1) en Map para búsqueda instantánea sin recorrer todo el arreglo
   const productLookupMap = useMemo(() => {
@@ -69,6 +76,12 @@ export function useHardwareBarcodeScanner({
     };
   }, [productLookupMap]);
 
+  const findScaleBarcodeMatch = useMemo(() => {
+    return (code: string): ScaleBarcodeParseResult | null => {
+      return parseScaleBarcode(code, products);
+    };
+  }, [products]);
+
   useEffect(() => {
     if (!enabled) return;
 
@@ -99,8 +112,21 @@ export function useHardwareBarcodeScanner({
             onScanMatchRef.current(found, scannedCode);
             setLastScannedProduct(found.nombre);
             window.setTimeout(() => setLastScannedProduct(null), 2500);
-          } else if (onScanNotFoundRef.current) {
-            onScanNotFoundRef.current(scannedCode);
+          } else {
+            const scaleMatch = findScaleBarcodeMatch(scannedCode);
+            if (scaleMatch && onScaleScanMatchRef.current) {
+              onScaleScanMatchRef.current(scaleMatch, scannedCode);
+              setLastScannedProduct(
+                `${scaleMatch.product.nombre} (${scaleMatch.quantity} ${scaleMatch.product.unidad_medida || "Kg"})`
+              );
+              window.setTimeout(() => setLastScannedProduct(null), 2500);
+            } else if (scaleMatch) {
+              onScanMatchRef.current(scaleMatch.product, scannedCode);
+              setLastScannedProduct(scaleMatch.product.nombre);
+              window.setTimeout(() => setLastScannedProduct(null), 2500);
+            } else if (onScanNotFoundRef.current) {
+              onScanNotFoundRef.current(scannedCode);
+            }
           }
         }
       } else if (e.key.length === 1) {
@@ -112,12 +138,13 @@ export function useHardwareBarcodeScanner({
     return () => {
       window.removeEventListener("keydown", handleGlobalKeyDown);
     };
-  }, [enabled, findProductByCode]);
+  }, [enabled, findProductByCode, findScaleBarcodeMatch]);
 
   return {
     lastScannedProduct,
     setLastScannedProduct,
     findProductByCode,
+    findScaleBarcodeMatch,
     barcodeIndexSize: productLookupMap.size,
   };
 }
