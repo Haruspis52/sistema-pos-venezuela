@@ -7,6 +7,7 @@ import './index.css';
 (window as any).__POS_REACT_MOUNTED__ = true;
 try {
   sessionStorage.removeItem("pos_updating_in_progress");
+  sessionStorage.removeItem("pos_preload_retried");
   if (window.location.search.includes("updated=")) {
     const cleanUrl = new URL(window.location.href);
     cleanUrl.searchParams.delete("updated");

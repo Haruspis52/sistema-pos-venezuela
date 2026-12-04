@@ -1785,8 +1785,14 @@ FORMA DE PAGO:                                    ${sale.metodo_pago || "Efectiv
     }
     try {
       const { createServer: createViteServer } = await import("vite");
+      // Desactivar HMR y file-watching en middlewareMode evita que @vite/client haga polling
+      // cada 2 segundos y recargue la ventana en bucle cuando corre en Windows local.
       viteServer = await createViteServer({
-        server: { middlewareMode: true },
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          watch: null,
+        },
         appType: "spa",
       });
       app.use(viteServer.middlewares);
@@ -1856,17 +1862,34 @@ FORMA DE PAGO:                                    ${sale.metodo_pago || "Efectiv
     });
   }
 
+  const writeStartupLog = (line: string) => {
+    try {
+      const logDir = path.join(process.cwd(), "datos_locales");
+      fs.mkdirSync(logDir, { recursive: true });
+      fs.appendFileSync(
+        path.join(logDir, "server_startup.log"),
+        `[${new Date().toISOString()}] ${line}\n`,
+        "utf-8"
+      );
+    } catch {}
+  };
+
   httpServer = app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Servidor de inventario corriendo en http://0.0.0.0:${PORT}`);
+    const modeLabel = useProductionStatic ? "PRODUCCION (dist)" : "ESTANDAR (Vite)";
+    const msg = `Servidor de inventario corriendo en http://0.0.0.0:${PORT} [${modeLabel}]`;
+    console.log(msg);
+    writeStartupLog(msg);
   });
 
   httpServer.on("error", (err: NodeJS.ErrnoException) => {
     if (err.code === "EADDRINUSE") {
-      console.error(
-        `[FaradayPOS] El puerto ${PORT} ya está en uso (es probable que el servidor ya esté abierto en segundo plano).`
-      );
+      const msg = `[FaradayPOS] El puerto ${PORT} ya está en uso (es probable que el servidor ya esté abierto en segundo plano).`;
+      console.error(msg);
+      writeStartupLog(msg);
     } else {
-      console.error("[FaradayPOS] Error iniciando el servidor HTTP:", err.message || err);
+      const msg = `[FaradayPOS] Error iniciando el servidor HTTP: ${err.message || err}`;
+      console.error(msg);
+      writeStartupLog(msg);
     }
     process.exit(1);
   });
@@ -1874,5 +1897,14 @@ FORMA DE PAGO:                                    ${sale.metodo_pago || "Efectiv
 
 startServer().catch((err) => {
   console.error("[FaradayPOS] Error fatal durante el arranque del servidor:", err);
+  try {
+    const logDir = path.join(process.cwd(), "datos_locales");
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.appendFileSync(
+      path.join(logDir, "server_startup.log"),
+      `[${new Date().toISOString()}] FATAL: ${err?.stack || err}\n`,
+      "utf-8"
+    );
+  } catch {}
   process.exit(1);
 });

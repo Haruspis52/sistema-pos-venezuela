@@ -32,42 +32,35 @@
     </div>
     <script>
       (function () {
-        var triggerSafeReload = function (reason) {
+        var triggerOneShotReload = function (reason) {
           try {
-            var lastReload = parseInt(sessionStorage.getItem("pos_auto_reload_ts") || "0", 10);
-            var now = Date.now();
-            if (now - lastReload < 8000) return;
-            sessionStorage.setItem("pos_auto_reload_ts", String(now));
-            console.warn("[FaradayPOS Auto-Recovery] Recargando tras actualizacion (" + reason + ")...");
+            if (sessionStorage.getItem("pos_preload_retried") === "1") return;
+            sessionStorage.setItem("pos_preload_retried", "1");
+            console.warn("[FaradayPOS Auto-Recovery] Reintento único tras error de módulo (" + reason + ")...");
             var url = new URL(window.location.href);
-            url.searchParams.set("updated", String(now));
+            url.searchParams.set("updated", String(Date.now()));
             window.location.replace(url.toString());
-          } catch (e) {
-            window.location.reload();
-          }
+          } catch (e) {}
         };
 
         window.addEventListener("vite:preloadError", function (event) {
           event.preventDefault();
-          triggerSafeReload("vite:preloadError");
+          triggerOneShotReload("vite:preloadError");
         });
-
-        window.addEventListener("error", function (event) {
-          var msg = String((event && event.message) || "");
-          if (
-            msg.indexOf("Failed to fetch dynamically imported module") !== -1 ||
-            msg.indexOf("Importing a module script failed") !== -1 ||
-            msg.indexOf("Outdated Optimize Dep") !== -1
-          ) {
-            triggerSafeReload("moduleLoadError");
-          }
-        }, true);
 
         setTimeout(function () {
           if (!window.__POS_REACT_MOUNTED__) {
-            triggerSafeReload("mountWatchdog");
+            var root = document.getElementById("root");
+            if (root && !document.getElementById("pos-manual-retry-btn")) {
+              var hint = document.createElement("div");
+              hint.style.cssText = "position:fixed;bottom:24px;left:50%;transform:translateX(-50%);background:#1e293b;border:1px solid #334155;color:#e2e8f0;padding:12px 18px;border-radius:12px;font-family:system-ui,sans-serif;font-size:13px;display:flex;align-items:center;gap:12px;box-shadow:0 12px 30px rgba(0,0,0,0.45);z-index:9999;";
+              hint.innerHTML = '<span>La carga inicial está tardando más de lo normal...</span><button id="pos-manual-retry-btn" style="background:#2563eb;color:#fff;border:none;padding:6px 12px;border-radius:8px;font-weight:700;cursor:pointer;font-size:12px;">Reintentar</button>';
+              root.appendChild(hint);
+              var btn = document.getElementById("pos-manual-retry-btn");
+              if (btn) btn.onclick = function () { window.location.reload(); };
+            }
           }
-        }, 4500);
+        }, 20000);
       })();
     </script>
     <script type="module" src="/src/main.tsx"></script>

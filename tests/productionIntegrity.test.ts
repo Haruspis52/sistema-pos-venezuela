@@ -38,10 +38,12 @@ describe("Integridad del Servidor de Producción y Actualizador (Regresión 'Not
     expect(updateBat).toContain("npm install --include=dev");
     expect(startBat).toContain('if not exist "dist\\index.html"');
     expect(startBat).toContain('if not exist "dist\\assets"');
-    expect(startBat).toContain("/api/health");
+    expect(startBat).toContain("wait_and_open_browser.cjs");
+    expect(startBat).not.toContain("Invoke-WebRequest");
+    expect(fs.existsSync(path.join(ROOT_DIR, "scripts", "wait_and_open_browser.cjs"))).toBe(true);
   });
 
-  it("INICIAR_EN_SEGUNDO_PLANO.vbs espera activamente a /api/health sin falsos positivos de netstat", () => {
+  it("INICIAR_EN_SEGUNDO_PLANO.vbs espera activamente a /api/health y lanza node.exe sin comillas anidadas en cmd /c", () => {
     const vbsSource = fs.readFileSync(
       path.join(ROOT_DIR, "INICIAR_EN_SEGUNDO_PLANO.vbs"),
       "utf-8"
@@ -53,8 +55,20 @@ describe("Integridad del Servidor de Producción y Actualizador (Regresión 'Not
 
     expect(vbsCodeOnly).toContain("http://127.0.0.1:3000/api/health");
     expect(vbsCodeOnly).toContain("IsServerReady");
+    expect(vbsCodeOnly).toContain('ProcEnv("NODE_ENV") = "production"');
     expect(vbsCodeOnly).not.toContain("findstr :3000");
     expect(vbsCodeOnly).not.toContain("netstat -ano");
+    expect(vbsCodeOnly).not.toContain("cmd /c cd /d");
+  });
+
+  it("desactiva Vite HMR en server.ts y evita el bucle de recarga automática en index.html", () => {
+    const serverSource = fs.readFileSync(path.join(ROOT_DIR, "server.ts"), "utf-8");
+    const indexHtml = fs.readFileSync(path.join(ROOT_DIR, "index.html"), "utf-8");
+
+    expect(serverSource).toContain("hmr: false");
+    expect(serverSource).toContain("watch: null");
+    expect(indexHtml).not.toContain("mountWatchdog");
+    expect(indexHtml).toContain("pos_preload_retried");
   });
 
   it("si existe compilación en dist/, contiene index.html válido y server.cjs", () => {
